@@ -218,7 +218,7 @@ CorHttpConn* corHttpConnGet(CorHttpServer* serverP, int fd)
   if (connP != NULL)
     serverP->freeConns = connP->next;            // a slot used before
   else if ((connP = connSlotSetup(serverP)) == NULL)
-    return NULL;                                 // pool exhausted - the caller answers 503
+    return NULL;                                 // pool exhausted - the caller closes the connection at once
 
   connP->next = NULL;
 
