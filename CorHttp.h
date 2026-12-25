@@ -112,6 +112,9 @@ typedef struct CorHttpConn
 {
   int                  fd;
   int                  state;                    // internal; see corHttpInternal.h
+  bool                 holdable;                 // internal: inside the done callback of a connection that goes on (corHttpHold)
+  bool                 held;                     // internal: out of the loop's care until corHttpHoldEnd
+  bool                 holdEnd;                  // internal: on the resume queue to be read again, not to answer
 
   // Read buffer. Grows on demand up to the server's maxRequestSize.
   char*                buf;
@@ -360,6 +363,24 @@ extern CorHttpStatus  corHttpAcceptShare(CorHttpServer* serverV, int n);
 //
 extern const char*    corHttpHeader(CorHttpConn* connP, const char* key);      // case-insensitive
 extern const char*    corHttpUriParam(CorHttpConn* connP, const char* key);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corHttpHold / corHttpHoldEnd - the connection's next request is not read until the caller says so
+//
+// corHttpHold is called from INSIDE the done callback (CorHttpDoneCb): when the connection would go on to
+// its next request (keep-alive), it is instead set aside - not read, no idle timeout, not closed at the
+// stop - and true is returned; a connection that closes (or is upgraded) is not held, and false is returned.
+// The client's next request waits in the socket meanwhile. For a caller whose work for the request goes on
+// after its response and that has no room for more of it: the client that brings more waits, the others not.
+//
+// corHttpHoldEnd - only after a corHttpHold that returned true, once: the connection is read again. From any
+// thread, like corHttpResume (the loop takes it from the same queue).
+//
+extern bool           corHttpHold(CorHttpConn* connP);
+extern void           corHttpHoldEnd(CorHttpConn* connP);
 
 
 

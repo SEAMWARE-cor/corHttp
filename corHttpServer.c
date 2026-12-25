@@ -758,6 +758,20 @@ static void responseSend(CorHttpServer* serverP, CorHttpConn* connP)
 
 // -----------------------------------------------------------------------------
 //
+// connHoldStart - a connection held (corHttpHold): out of the loop's epoll, set aside as a suspended one is
+//
+static void connHoldStart(CorHttpServer* serverP, CorHttpConn* connP)
+{
+  if (connP->fd != -1)
+    epoll_ctl(serverP->epollFd, EPOLL_CTL_DEL, connP->fd, NULL);
+
+  connP->state = COR_HTTP_CONN_IDLE;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // responseDone - the whole response is out: the next request on the connection, or close it
 //
 static void responseDone(CorHttpServer* serverP, CorHttpConn* connP)
@@ -771,7 +785,9 @@ static void responseDone(CorHttpServer* serverP, CorHttpConn* connP)
     return;
   }
 
+  connP->holdable = (connP->keepAlive == true) && (serverP->keepAliveTimeout != 0);
   requestDone(serverP, connP);
+  connP->holdable = false;
 
   if ((connP->keepAlive == false) || (serverP->keepAliveTimeout == 0))
   {
@@ -780,6 +796,13 @@ static void responseDone(CorHttpServer* serverP, CorHttpConn* connP)
   }
 
   corHttpConnReset(connP);
+
+  if (connP->held == true)
+  {
+    connHoldStart(serverP, connP);
+    return;
+  }
+
   connP->state = COR_HTTP_CONN_READING;
   epollSet(serverP, connP, EPOLLIN, EPOLL_CTL_MOD);
 }
@@ -896,6 +919,33 @@ void corHttpSuspend(CorHttpConn* connP)
 
 // -----------------------------------------------------------------------------
 //
+// corHttpHold -
+//
+bool corHttpHold(CorHttpConn* connP)
+{
+  if (connP->holdable == false)
+    return false;
+
+  connP->held = true;
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corHttpHoldEnd - the loop reads the connection again (resumeDrain)
+//
+void corHttpHoldEnd(CorHttpConn* connP)
+{
+  connP->holdEnd = true;
+  corHttpResume(connP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corHttpResume - a worker has finished; the response is ready to go out
 //
 // Safe from any thread, and the only function here that is. It touches the
@@ -967,6 +1017,18 @@ static void resumeDrain(CorHttpServer* serverP)
     CorHttpConn* nextP = connP->next;
 
     connP->next  = NULL;
+
+    if (connP->holdEnd == true)                  // held (corHttpHold): its next request is read now
+    {
+      connP->holdEnd      = false;
+      connP->held         = false;
+      connP->lastActivity = corHttpNowMs();
+      connP->state        = COR_HTTP_CONN_READING;
+      epollSet(serverP, connP, EPOLLIN, EPOLL_CTL_ADD);
+      connP = nextP;
+      continue;
+    }
+
     connP->state = COR_HTTP_CONN_WRITING;
 
     //
@@ -1073,7 +1135,9 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
       return;
     }
 
+    connP->holdable = connP->keepAlive;
     requestDone(serverP, connP);
+    connP->holdable = false;
 
     if (connP->keepAlive == false)
     {
@@ -1082,6 +1146,13 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
     }
 
     corHttpConnReset(connP);
+
+    if (connP->held == true)
+    {
+      connHoldStart(serverP, connP);
+      return;
+    }
+
     connP->state = COR_HTTP_CONN_READING;
     epollSet(serverP, connP, EPOLLIN, EPOLL_CTL_MOD);
     return;
