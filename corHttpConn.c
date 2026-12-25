@@ -229,6 +229,9 @@ CorHttpConn* corHttpConnGet(CorHttpServer* serverP, int fd)
   connP->requests     = 0;
   connP->userData     = NULL;
   connP->lastActivity = corHttpNowMs();
+  connP->holdable     = false;
+  connP->held         = false;
+  connP->holdEnd      = false;
 
   corAllocBufferInit(&connP->alloc, connP->allocBuf, sizeof(connP->allocBuf), 8 * 1024, NULL, "corHttp-conn");
 
