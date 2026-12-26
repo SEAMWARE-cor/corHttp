@@ -170,6 +170,9 @@ typedef struct CorHttpConn
   bool                 continueSent;             // ... and we have already answered it
   bool                 keepAlive;
   bool                 inCallback;               // internal: inside requestCb - see corHttpResumeHere
+  bool                 suspendedHere;            // internal: a coroutine of this loop owns it (corHttpSuspendHere)
+  bool                 eventsMissed;             // internal: events came while suspendedHere - re-armed to see them again
+  uint32_t             armed;                    // internal: the epoll interest set now (0: not in the set)
   int                  requests;                 // served on this connection
   uint64_t             lastActivity;             // CLOCK_MONOTONIC ms, for the idle sweep
 
@@ -405,6 +408,20 @@ extern void           corHttpHoldEnd(CorHttpConn* connP);
 extern void           corHttpSuspend(CorHttpConn* connP);
 extern void           corHttpResume(CorHttpConn* connP);
 
+//
+// corHttpSuspendHere - corHttpSuspend for a request that becomes a coroutine of the loop's own thread
+//
+// The connection stays in the loop's epoll - no DEL now, no ADD at corHttpResumeHere: two system calls a
+// request less. What happens on the socket meanwhile (the client hangs up, sends more) is not acted on
+// while the coroutine owns the connection: the loop leaves its events alone, and the MOD that re-arms it
+// once the response is out (responseDone) reports again whatever is ready then. Only for a request that
+// is resumed with corHttpResumeHere, on this thread - a worker keeps corHttpSuspend.
+//
+extern void           corHttpSuspendHere(CorHttpConn* connP);
+
+
+
+// -----------------------------------------------------------------------------
 //
 // corHttpResumeHere - corHttpResume for code that runs ON the loop's thread (a coroutine of the loop):
 // the response goes out at once, no queue, no eventfd

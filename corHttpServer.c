@@ -201,7 +201,32 @@ static int epollSet(CorHttpServer* serverP, CorHttpConn* connP, uint32_t events,
   ev.events   = events | EPOLLET;
   ev.data.ptr = connP;
 
-  return epoll_ctl(serverP->epollFd, op, connP->fd, &ev);
+  int r = epoll_ctl(serverP->epollFd, op, connP->fd, &ev);
+
+  if (r == 0)
+    connP->armed = events;
+
+  return r;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// readArm - the connection waits for its next request: EPOLLIN only
+//
+// Edge-triggered, a registration that already is EPOLLIN alone needs no system call: readAll drained the
+// socket, and what the client sends next makes an edge of its own. A MOD only where the set is something
+// else (EPOLLOUT for a response that did not fit), or where events came while a coroutine owned the
+// connection (corHttpSuspendHere) - a MOD reports again what is ready now.
+//
+static void readArm(CorHttpServer* serverP, CorHttpConn* connP)
+{
+  if ((connP->armed == EPOLLIN) && (connP->eventsMissed == false))
+    return;
+
+  connP->eventsMissed = false;
+  epollSet(serverP, connP, EPOLLIN, EPOLL_CTL_MOD);
 }
 
 
@@ -765,6 +790,7 @@ static void connHoldStart(CorHttpServer* serverP, CorHttpConn* connP)
   if (connP->fd != -1)
     epoll_ctl(serverP->epollFd, EPOLL_CTL_DEL, connP->fd, NULL);
 
+  connP->armed = 0;
   connP->state = COR_HTTP_CONN_IDLE;
 }
 
@@ -804,7 +830,7 @@ static void responseDone(CorHttpServer* serverP, CorHttpConn* connP)
   }
 
   connP->state = COR_HTTP_CONN_READING;
-  epollSet(serverP, connP, EPOLLIN, EPOLL_CTL_MOD);
+  readArm(serverP, connP);
 }
 
 
@@ -912,7 +938,24 @@ void corHttpSuspend(CorHttpConn* connP)
   if ((serverP != NULL) && (connP->fd != -1))
     epoll_ctl(serverP->epollFd, EPOLL_CTL_DEL, connP->fd, NULL);
 
+  connP->armed = 0;
   connP->state = COR_HTTP_CONN_IDLE;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corHttpSuspendHere - the request becomes a coroutine of this loop: the connection stays in the epoll set
+//
+// corHttpSuspend's DEL is for a worker: a hang-up seen by the loop would close a connection another thread
+// still writes into. A coroutine runs on this thread, and connEvent leaves a connection it owns alone; the
+// MOD in responseDone re-arms it and reports again what is ready by then (CorHttp.h).
+//
+void corHttpSuspendHere(CorHttpConn* connP)
+{
+  connP->suspendedHere = true;
+  connP->state         = COR_HTTP_CONN_IDLE;
 }
 
 
@@ -982,7 +1025,11 @@ void corHttpResumeHere(CorHttpConn* connP)
   CorHttpServer* serverP = connP->serverP;
 
   connP->state = COR_HTTP_CONN_WRITING;
-  epollSet(serverP, connP, EPOLLIN, EPOLL_CTL_ADD);   // ADD: corHttpSuspend removed it
+
+  if (connP->suspendedHere == true)              // still in the epoll set (corHttpSuspendHere)
+    connP->suspendedHere = false;
+  else
+    epollSet(serverP, connP, EPOLLIN, EPOLL_CTL_ADD);   // ADD: corHttpSuspend removed it
 
   //
   // Still inside the callback - a coroutine that finished without ever waiting: requestReady sends the
@@ -1084,6 +1131,12 @@ static bool sinkRead(CorHttpConn* connP)
 //
 static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t events)
 {
+  if (connP->suspendedHere == true)              // a coroutine owns it: readArm's MOD reports this again
+  {
+    connP->eventsMissed = true;
+    return;
+  }
+
   if (events & (EPOLLERR | EPOLLHUP))
   {
     connClose(serverP, connP);
@@ -1154,7 +1207,7 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
     }
 
     connP->state = COR_HTTP_CONN_READING;
-    epollSet(serverP, connP, EPOLLIN, EPOLL_CTL_MOD);
+    readArm(serverP, connP);
     return;
   }
 
