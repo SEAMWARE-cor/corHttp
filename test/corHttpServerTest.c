@@ -384,6 +384,19 @@ COR_TEST(keepAlive)
 }
 
 
+COR_TEST(chunkedRequest)
+{
+  const char* text = "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n";
+
+  serverStart();
+  int fd = client();
+  COR_CHECK_STR(ask(fd, text), OK("13", "POST /a [abc]"));
+  COR_CHECK_STR(ask(fd, text), OK("13", "POST /a [abc]"));
+  close(fd);
+  serverStop();
+}
+
+
 COR_TEST(oneByteAtATime)
 {
   const char* text = "POST /slow HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nabcde";
@@ -450,6 +463,108 @@ COR_TEST(refusedByTheServer)
 }
 
 
+//
+// The cap is the size of the largest request that is served
+//
+static void lengthSay(CorHttpConn* connP)
+{
+  if (connP->bodyRefused == true)
+  {
+    corHttpResponseStatus(connP, 413);
+    corHttpResponseHeader(connP, "Refused", corHttpHeader(connP, "Content-Length"));
+    return;
+  }
+
+  char* out = (char*) malloc(20);
+  connP->userData = out;
+  corHttpResponseStatus(connP, 200);
+  corHttpResponseBody(connP, out, snprintf(out, 20, "%d", connP->body.len));
+}
+
+COR_TEST(requestCap)
+{
+  static char text[21000];
+  int         start = snprintf(text, sizeof(text), "POST / HTTP/1.1\r\nContent-Length: 19000\r\n\r\n");
+
+  handler = lengthSay;
+  serverInit(4);
+  server.maxRequestSize = 19000 + start;
+  serverRun();
+
+  memset(&text[start], 'x', 19000);
+  int fd = client();
+  COR_CHECK_STR(ask(fd, text), OK("5", "19000"));                     // exactly the cap
+  COR_CHECK_STR(ask(fd, text), OK("5", "19000"));
+  close(fd);
+
+  fd = client();
+  COR_CHECK_STR(ask(fd, "POST / HTTP/1.1\r\nContent-Length: 19001\r\n\r\n"), "HTTP/1.1 413 Content Too Large|Connection: close|Content-Length: 0|");
+  COR_CHECK(ended(fd));
+
+  fd = client();
+  COR_CHECK_STR(ask(fd, "POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n"),
+                "HTTP/1.1 413 Content Too Large|Connection: close|Refused: 99999999999999999999|Content-Length: 0|");
+  COR_CHECK(ended(fd));
+
+  memset(text, 'x', 20000);                                           // no end of the header section
+  text[20000] = 0;
+  fd = client();
+  COR_CHECK_STR(ask(fd, text), "HTTP/1.1 413 Content Too Large|Connection: close|Content-Length: 0|");
+  COR_CHECK(ended(fd));
+
+  serverStop();
+}
+
+
+//
+// The body is announced, and does not fit once it is here: the answer must not look at the request, that the growing
+// buffer has moved
+//
+COR_TEST(tooLargeWithARequestRead)
+{
+  static char text[41000];
+
+  serverInit(4);
+  server.maxRequestSize = 30000;
+  serverRun();
+
+  int fd = client();
+  say(fd, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n");
+  msleep(50);
+  memset(text, 'x', 40000);
+  say(fd, "6000\r\n");
+  say(fd, text);
+  const char* head = answer(fd);
+  COR_CHECK((strncmp(head, "HTTP/1.1 413 ", 13) == 0) || (strncmp(head, "HTTP/1.1 400 ", 13) == 0));
+  close(fd);
+  serverStop();
+}
+
+
+//
+// Two lengths: refused at once - and what comes behind changes nothing
+//
+COR_TEST(twoLengthsAndMuchMore)
+{
+  static char text[150001];
+
+  serverInit(4);
+  server.maxRequestSize = 100000;
+  serverRun();
+
+  int fd = client();
+  say(fd, "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 90000\r\n\r\nx");
+  COR_CHECK_STR(answer(fd), "HTTP/1.1 400 Bad Request|Connection: close|Content-Length: 0|");
+  memset(text, 'x', 150000);
+  send(fd, text, 150000, MSG_NOSIGNAL);                               // the server may have closed already
+  close(fd);
+
+  COR_CHECK_STR(ask(client(), "GET /a HTTP/1.1\r\nConnection: close\r\n\r\n"), CLOSED("9", "GET /a []"));
+  serverStop();
+  COR_CHECK_INT(requests, 1);
+}
+
+
 COR_TEST(expectContinue)
 {
   serverStart();
@@ -462,6 +577,46 @@ COR_TEST(expectContinue)
   msleep(20);                                                         // told once
   COR_CHECK_STR(ask(fd, "def"), OK("16", "POST /a [abcdef]"));
   close(fd);
+  serverStop();
+}
+
+
+COR_TEST(expectContinueChunked)
+{
+  serverStart();
+  int fd = client();
+
+  say(fd, "POST /b HTTP/1.1\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n");
+  COR_CHECK_STR(lineIn(fd), "HTTP/1.1 100 Continue");
+  COR_CHECK_STR(lineIn(fd), "");
+  COR_CHECK_STR(ask(fd, "1\r\na\r\n0\r\n\r\n"), OK("11", "POST /b [a]"));
+
+  close(fd);
+  serverStop();
+}
+
+
+//
+// More than one request in one piece: the first is answered, and the client told that the others are not - it sends
+// them again on a new connection (RFC 9112 9.3.2) instead of waiting for answers that do not come
+//
+COR_TEST(requestsBehindARequest)
+{
+  serverStart();
+
+  int fd = client();
+  COR_CHECK_STR(ask(fd, "GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n"), CLOSED("9", "GET /1 []"));
+  COR_CHECK(ended(fd));
+
+  fd = client();
+  COR_CHECK_STR(ask(fd, "POST /1 HTTP/1.1\r\nContent-Length: 1\r\n\r\naGET /2 HTTP/1.1\r\n\r\n"), CLOSED("11", "POST /1 [a]"));
+  COR_CHECK(ended(fd));
+
+  fd = client();                                                      // an empty line behind a body is not a request
+  COR_CHECK_STR(ask(fd, "POST /1 HTTP/1.1\r\nContent-Length: 1\r\n\r\na\r\n"), OK("11", "POST /1 [a]"));
+  COR_CHECK_STR(ask(fd, "\r\nGET /2 HTTP/1.1\r\n\r\n"), OK("9", "GET /2 []"));
+  close(fd);
+
   serverStop();
 }
 
@@ -500,6 +655,36 @@ static bool bigIn(int fd)
   return ok;
 }
 
+//
+// A request that comes while the answer to the one before it is still being written waits for its turn
+//
+COR_TEST(requestBehindALargeAnswer)
+{
+  handler = bigAnswer;
+  serverStart();
+
+  int fd = client();
+  say(fd, "GET /big HTTP/1.1\r\n\r\n");
+  until(requests == 1);
+  msleep(100);                                                        // the socket is full by now
+  say(fd, "GET /next HTTP/1.1\r\n\r\n");
+  msleep(100);
+  COR_CHECK_INT(requests, 1);
+  COR_CHECK(bigIn(fd));
+  COR_CHECK_STR(answer(fd), OK("12", "GET /next []"));
+  close(fd);
+
+  fd = client();                                                      // a client that leaves in the middle
+  say(fd, "GET /big HTTP/1.1\r\n\r\n");
+  until(requests == 3);
+  msleep(50);
+  close(fd);
+  until(dones == 3);
+  COR_CHECK_INT(dones, 3);
+  serverStop();
+}
+
+
 COR_TEST(noKeepAlive)
 {
   handler = bigAnswer;
@@ -521,6 +706,34 @@ COR_TEST(noKeepAlive)
   msleep(2100);
   COR_CHECK_STR(ask(fd, "GET /b HTTP/1.1\r\n\r\n"), CLOSED("9", "GET /b []"));
   COR_CHECK(ended(fd));
+  serverStop();
+}
+
+
+//
+// A client that says it sends no more - shutdown(SHUT_WR) - still waits for its answer. The loop starts after that: it
+// sees the request and the end in one go
+//
+COR_TEST(halfClosed)
+{
+  int fdV[4];
+
+  serverInit(4);
+  for (int ix = 0; ix < 4; ix++)
+    fdV[ix] = client();
+  say(fdV[0], "GET /a HTTP/1.1\r\n\r\n");
+  say(fdV[1], "GET /a HTTP/1.1\r\n");                                 // half a request
+  say(fdV[2], "GET /a\x01 HTTP/1.1\r\n\r\n");
+  for (int ix = 0; ix < 4; ix++)
+    shutdown(fdV[ix], SHUT_WR);
+  serverRun();
+
+  COR_CHECK_STR(answer(fdV[0]), CLOSED("9", "GET /a []"));
+  COR_CHECK(ended(fdV[0]));
+  COR_CHECK(ended(fdV[1]));
+  COR_CHECK_STR(answer(fdV[2]), "HTTP/1.1 400 Bad Request|Connection: close|Content-Length: 0|");
+  COR_CHECK(ended(fdV[2]));
+  COR_CHECK(ended(fdV[3]));
   serverStop();
 }
 
@@ -801,6 +1014,9 @@ static void upgradeTry(const char* text, const char* extra)
 
 COR_TEST(upgradeAlone)     { upgradeTry("GET /raw HTTP/1.1\r\nUpgrade: raw\r\nConnection: Upgrade\r\n\r\n",        "");      }
 COR_TEST(upgradeWithBytes) { upgradeTry("GET /raw HTTP/1.1\r\nUpgrade: raw\r\nConnection: Upgrade\r\n\r\nhello",   "hello"); }
+COR_TEST(upgradeWithBody)  { upgradeTry("GET /raw HTTP/1.1\r\nUpgrade: raw\r\nContent-Length: 2\r\n\r\nabhello",   "hello"); }
+
+
 // -----------------------------------------------------------------------------
 //
 // A file as the body
@@ -883,6 +1099,51 @@ COR_TEST(file)
   say(fd, "GET /file HTTP/1.1\r\n\r\n");
   answerIn(fd, &body, &len);
   COR_CHECK_INT(len, 10);
+  free(body);
+  COR_CHECK(ended(fd));
+  serverStop();
+  fileRemove();
+}
+
+
+COR_TEST(fileToAClientThatIsGone)
+{
+  fileMake();
+  handler = fileAnswer;
+  serverStart();
+
+  int fd     = client();
+  fileLength = FILE_SIZE;
+  say(fd, "GET /file HTTP/1.1\r\n\r\n");
+  lineIn(fd);
+  close(fd);
+  until(server.activeConns == 0);
+  COR_CHECK_INT(server.activeConns, 0);
+  serverStop();
+  fileRemove();
+}
+
+
+//
+// What a client sends while a file or a stream is written to it is dropped: the connection ends with the response
+//
+COR_TEST(requestBehindAFile)
+{
+  char* body;
+  int   len;
+
+  fileMake();
+  handler = fileAnswer;
+  serverStart();
+
+  int fd = client();
+  fileLength = FILE_SIZE;
+  say(fd, "GET /file HTTP/1.1\r\n\r\n");
+  msleep(100);
+  say(fd, "GET /file HTTP/1.1\r\n\r\n");
+  msleep(50);
+  answerIn(fd, &body, &len);
+  COR_CHECK_INT(len, FILE_SIZE);
   free(body);
   COR_CHECK(ended(fd));
   serverStop();
@@ -991,6 +1252,33 @@ COR_TEST(streamToAClientThatIsGone)
   COR_CHECK(ended(fd));
   COR_CHECK_INT(corHttpStreamWrite(sP, "tick", 4), false);
   corHttpStreamEnd(sP);
+  serverStop();
+}
+
+
+COR_TEST(streamToAClientThatDoesNotRead)
+{
+  handler = streamAnswer;
+  serverStart();
+
+  int            fd    = client();
+  CorHttpStream* sP    = streamAsk(fd, "GET /stream HTTP/1.1\r\n\r\n");
+  char*          data  = (char*) calloc(1, 65536);
+  int            wrote = 0;
+
+  while ((wrote < 100000000) && (corHttpStreamWrite(sP, data, 65536) == true))
+  {
+    wrote += 65536;
+    if (wrote % (16 * 65536) == 0)
+      msleep(1);                                                      // the loop takes them, until the socket is full
+  }
+  COR_CHECK(wrote >= COR_HTTP_STREAM_PENDING_MAX);
+  COR_CHECK(wrote < 100000000);
+  corHttpStreamEnd(sP);
+  until(server.activeConns == 0);
+  COR_CHECK_INT(server.activeConns, 0);                               // disconnected
+  close(fd);
+  free(data);
   serverStop();
 }
 
@@ -1340,6 +1628,14 @@ COR_TEST(connectionRefused)
 }
 
 
+COR_TEST(continueRefused)
+{
+  failNext(1, EPIPE);
+  sendMock = failSend;
+  refusedOnce("send 100", "POST / HTTP/1.1\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n", false);
+}
+
+
 COR_TEST(noMemoryForTheRequest)
 {
   static char text[20001];
@@ -1474,6 +1770,80 @@ COR_TEST(largeAnswerRefused)
 }
 
 
+//
+// No descriptor left for a new connection: the listener is left alone for a while instead of the loop asking again and
+// again, and the client is served once there is one
+//
+static atomic_int accepts;
+static int        acceptsRefused;
+
+static int noDescriptor(int fd, struct sockaddr* addrP, socklen_t* lenP, int flags)
+{
+  if (atomic_fetch_add(&accepts, 1) < acceptsRefused)
+  {
+    errno = EMFILE;
+    return -1;
+  }
+  return __real_accept4(fd, addrP, lenP, flags);
+}
+
+COR_TEST(noDescriptorForAConnection)
+{
+  acceptsRefused = 1000000000;
+  accept4Mock    = noDescriptor;
+  serverStart();
+  int fd = client();
+  say(fd, GET);
+  msleep(300);
+  COR_CHECK(accepts > 0);
+  COR_CHECK(accepts < 5);
+  acceptsRefused = 0;
+  COR_CHECK_STR(answer(fd), OK("9", "GET /a []"));
+  close(fd);
+  serverStop();
+}
+
+
+COR_TEST(noDescriptorForAGroup)
+{
+  CorHttpServer        serverV[2];
+  CorHttpListenOptions handed = { NULL, false, true };
+  pthread_t            loopV[2];
+
+  corHttpInitOptions(&serverV[0], 0, &loopback, 4, requestIn);
+  corHttpInitOptions(&serverV[1], 0, &handed, 4, requestIn);
+  COR_CHECK_INT(corHttpAcceptShare(serverV, 2), CorHttpOk);
+  serverV[0].doneCb = serverV[1].doneCb = requestOver;
+  server.listenFd   = serverV[0].listenFd;
+  acceptsRefused    = 1000000000;
+  accept4Mock       = noDescriptor;
+  for (int ix = 0; ix < 2; ix++)
+    pthread_create(&loopV[ix], NULL, loopThread, &serverV[ix]);
+
+  int fd = client();
+  say(fd, GET);
+  msleep(300);
+  COR_CHECK(accepts < 5);
+  acceptsRefused = 0;
+  COR_CHECK_STR(answer(fd), OK("9", "GET /a []"));
+  close(fd);
+
+  failNext(1, EINTR);
+  accept4Mock = failAccept;
+  fd = client();                                                      // to the other loop: served
+  COR_CHECK_STR(ask(fd, GET), OK("9", "GET /a []"));
+  close(fd);
+  close(client());                                                    // the first loop's turn
+
+  for (int ix = 0; ix < 2; ix++)
+  {
+    corHttpStop(&serverV[ix]);
+    pthread_join(loopV[ix], NULL);
+    corHttpRelease(&serverV[ix]);
+  }
+}
+
+
 COR_TEST(noMemoryToDeal)
 {
   CorHttpServer        serverV[2];
@@ -1494,6 +1864,33 @@ COR_TEST(noMemoryToDeal)
   pthread_join(thread, NULL);
   corHttpRelease(&serverV[0]);
   corHttpRelease(&serverV[1]);
+}
+
+
+//
+// The interim 100 cannot be written because the client reads nothing: the loop goes on, and so does the request
+//
+static ssize_t no100(int fd, const void* buf, size_t size, int flags)
+{
+  if ((size == 25) && (fails() == true))
+    return -1;
+  return __real_send(fd, buf, size, flags);
+}
+
+COR_TEST(continueNotSent)
+{
+  failNext(1, EAGAIN);
+  sendMock = no100;
+  serverStart();
+  int fd = client();
+  say(fd, "POST /a HTTP/1.1\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n");
+  until(calls == 1);
+  msleep(20);
+  COR_CHECK_INT(calls, 1);
+  COR_CHECK_STR(ask(fd, "x"), OK("11", "POST /a [x]"));
+  close(fd);
+  mocksOff();
+  serverStop();
 }
 
 
@@ -1540,5 +1937,98 @@ COR_TEST(slowReader)
   free(buf);
   close(fd);
   serverStop();
+}
+
+
+//
+// The events of one turn of the loop, given: the first closes a connection, the second accepts another - that gets the
+// place of the first - and the third was for the first
+//
+static struct epoll_event  turnV[4];
+static int                 turnN;
+static int                 turns;
+
+static int turnWait(int epollFd, struct epoll_event* eventV, int max, int timeout)
+{
+  (void) epollFd;
+  (void) max;
+  (void) timeout;
+
+  if (turns++ == 0)
+  {
+    memcpy(eventV, turnV, turnN * sizeof(turnV[0]));
+    return turnN;
+  }
+
+  corHttpStop(&server);
+  return 0;
+}
+
+static void turn(int n)
+{
+  turnN          = n;
+  turns          = 0;
+  atomic_store(&server.stopped, false);
+  COR_CHECK_INT(corHttpServe(&server), CorHttpOk);
+}
+
+
+COR_TEST(eventOfAConnectionThatIsGone)
+{
+  char c;
+
+  epoll_waitMock = turnWait;
+  serverInit(4);
+  int one = client();
+  turnV[0].events   = EPOLLIN;
+  turnV[0].data.ptr = NULL;
+  turn(1);
+  COR_CHECK_INT(server.activeConns, 1);
+
+  int two = client();
+  turnV[0].events   = EPOLLHUP;
+  turnV[0].data.ptr = &server.connPool[0];
+  turnV[1].events   = EPOLLIN;
+  turnV[1].data.ptr = NULL;
+  turnV[2].events   = EPOLLHUP;
+  turnV[2].data.ptr = &server.connPool[0];
+  turn(3);
+  COR_CHECK_INT(server.activeConns, 1);
+  COR_CHECK_INT(recv(two, &c, 1, MSG_DONTWAIT), -1);                  // still connected
+  COR_CHECK((errno == EAGAIN) || (errno == EWOULDBLOCK));
+  COR_CHECK(ended(one));
+
+  turnV[0].events   = EPOLLHUP;                                       // closed, and nobody in its place
+  turnV[1].events   = EPOLLIN | EPOLLHUP;
+  turnV[1].data.ptr = &server.connPool[0];
+  turn(2);
+  COR_CHECK_INT(server.activeConns, 0);
+  COR_CHECK(ended(two));
+  corHttpRelease(&server);
+}
+
+
+//
+// ... and of a connection that has been set aside since (corHttpSuspend, corHttpHold): it is not the loop's
+//
+COR_TEST(eventOfAConnectionSetAside)
+{
+  epoll_waitMock = turnWait;
+  handler        = suspend;
+  serverInit(4);
+  int fd = client();
+  turnV[0].events   = EPOLLIN;
+  turnV[0].data.ptr = NULL;
+  turn(1);
+  say(fd, GET);
+  turnV[0].data.ptr = &server.connPool[0];
+  turnV[1].events   = EPOLLHUP;
+  turnV[1].data.ptr = &server.connPool[0];
+  turn(2);
+  COR_CHECK_INT(server.activeConns, 1);
+  COR_CHECK(kept == &server.connPool[0]);
+  COR_CHECK_INT(dones, 0);
+  corHttpRelease(&server);
+  close(fd);
 }
 #endif  // mocks
