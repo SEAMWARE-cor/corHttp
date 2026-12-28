@@ -19,6 +19,7 @@
 // once carried a large entity keeps the room for the next one, and the pool
 // converges on the working set instead of oscillating around it.
 //
+#include <limits.h>                              // INT_MAX
 #include <stdlib.h>                              // malloc, free, realloc
 #include <string.h>                              // memset
 #include <time.h>                                // clock_gettime
@@ -157,6 +158,33 @@ void corHttpConnPoolRelease(CorHttpServer* serverP)
 
 // -----------------------------------------------------------------------------
 //
+// corHttpRequestClear - no request parsed: no slice into a buffer that the next read may move
+//
+void corHttpRequestClear(CorHttpConn* connP)
+{
+  connP->method.s           = NULL;
+  connP->method.len         = 0;
+  connP->path.s             = NULL;
+  connP->path.len           = 0;
+  connP->query.s            = NULL;
+  connP->query.len          = 0;
+  connP->version.s          = NULL;
+  connP->version.len        = 0;
+  connP->body.s             = NULL;
+  connP->body.len           = 0;
+  connP->headers            = 0;
+  connP->uriParams          = 0;
+  connP->headersTruncated   = false;
+  connP->uriParamsTruncated = false;
+  connP->contentLength      = -1;
+  connP->bodyRefused        = false;
+  connP->expectContinue     = false;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corHttpConnReset - ready this connection for the NEXT request on it
 //
 // Not the same thing as returning it to the pool: the fd stays open, the read
@@ -171,24 +199,10 @@ void corHttpConnReset(CorHttpConn* connP)
 {
   connP->bufUsed            = 0;
 
-  connP->method.s           = NULL;
-  connP->method.len         = 0;
-  connP->path.s             = NULL;
-  connP->path.len           = 0;
-  connP->query.s            = NULL;
-  connP->query.len          = 0;
-  connP->version.s          = NULL;
-  connP->version.len        = 0;
-  connP->body.s             = NULL;
-  connP->body.len           = 0;
+  corHttpRequestClear(connP);
 
-  connP->headers            = 0;
-  connP->uriParams          = 0;
-  connP->headersTruncated   = false;
-  connP->uriParamsTruncated = false;
-  connP->contentLength      = -1;
-  connP->bodyRefused        = false;
-  connP->expectContinue     = false;
+  connP->scanned            = 0;
+  connP->chunkScanned       = 0;
   connP->continueSent       = false;
 
   connP->statusCode         = 0;
@@ -300,29 +314,31 @@ void corHttpConnPut(CorHttpServer* serverP, CorHttpConn* connP)
 // segments would otherwise realloc once per segment, which is O(n^2) copying
 // for a large entity.
 //
+// Up to the cap, plus two: a request of exactly that size leaves room to see
+// that nothing follows it, and for the terminator. There the room is what is
+// left of it; CorHttpTooLarge once it is all used.
+//
 CorHttpStatus corHttpConnBufGrow(CorHttpServer* serverP, CorHttpConn* connP, int need)
 {
-  int required = connP->bufUsed + need + 1;      // +1: the body's NUL, written past bufUsed
+  int64_t required = (int64_t) connP->bufUsed + need + 1;      // +1: the body's NUL, written past bufUsed
+  int64_t max      = (serverP->maxRequestSize > 0) ? (int64_t) serverP->maxRequestSize + 2 : INT_MAX;
+
+  if (max > INT_MAX)
+    max = INT_MAX;
+
+  if (required > max)
+    required = max;
 
   if (required <= connP->bufSize)
-    return CorHttpOk;
+    return (connP->bufSize - connP->bufUsed > 1) ? CorHttpOk : CorHttpTooLarge;
 
-  int newSize = connP->bufSize;
+  int64_t newSize = connP->bufSize;
 
   while (newSize < required)
     newSize *= 2;
 
-  if ((serverP->maxRequestSize > 0) && (newSize > serverP->maxRequestSize))
-  {
-    //
-    // One last try at exactly the cap: a request that fits it must not be
-    // refused merely because the doubling overshot.
-    //
-    if (required > serverP->maxRequestSize)
-      return CorHttpTooLarge;
-
-    newSize = serverP->maxRequestSize;
-  }
+  if (newSize > max)
+    newSize = max;
 
   char* newBuf = (char*) realloc(connP->buf, newSize);
 
@@ -330,7 +346,7 @@ CorHttpStatus corHttpConnBufGrow(CorHttpServer* serverP, CorHttpConn* connP, int
     return CorHttpOutOfMemory;
 
   connP->buf     = newBuf;
-  connP->bufSize = newSize;
+  connP->bufSize = (int) newSize;
 
   return CorHttpOk;
 }

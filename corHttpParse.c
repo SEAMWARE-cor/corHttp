@@ -21,11 +21,21 @@
 // after the next read can no longer find the end of the line. The request then
 // never completes and the connection sits until the idle sweep takes it.
 //
-// So completeness is decided FIRST, by a scan that writes nothing, and the
-// destructive parse runs exactly once on a request already known to be whole.
+// So everything up to the end of the request is READ first: the lines are
+// checked, the slices recorded, and the length of the body found, with nothing
+// written. Only when the last byte is there are the terminators put in.
 //
-#include <stdlib.h>                              // atoi
-#include <string.h>                              // memchr, memcmp, memcpy, strlen, strncasecmp
+// WHERE THE REQUEST ENDS has to be beyond doubt. A proxy in front of this
+// server decides it too, and where the two disagree a client can hide a second
+// request inside the first (request smuggling, RFC 9112 § 11.2). So what two
+// recipients can read in two ways is refused, not repaired: a Content-Length
+// that is not digits or comes with two values, a Transfer-Encoding beside it,
+// a space before a colon, a folded line, a CR that ends no line.
+//
+#include <limits.h>                              // INT_MAX
+#include <stdint.h>                              // int64_t
+#include <string.h>                              // memchr, memcmp, memcpy, memmove, strlen
+#include <strings.h>                             // strncasecmp
 
 #include "corAlloc/corAlloc.h"                   // corAlloc
 
@@ -36,31 +46,59 @@
 
 // -----------------------------------------------------------------------------
 //
+// tokenChar - the characters of a method and of a header name (RFC 9110 § 5.6.2)
+//
+static const char tokenChar[256] =
+{
+  ['!'] = 1, ['#'] = 1, ['$'] = 1, ['%'] = 1, ['&'] = 1, ['\''] = 1, ['*'] = 1, ['+'] = 1, ['-'] = 1, ['.'] = 1, ['^'] = 1, ['_'] = 1, ['`'] = 1, ['|'] = 1, ['~'] = 1,
+  ['0' ... '9'] = 1, ['A' ... 'Z'] = 1, ['a' ... 'z'] = 1
+};
+
+
+
+// -----------------------------------------------------------------------------
+//
+// Framing - what the header section says about the end of the request and of the connection
+//
+typedef struct Framing
+{
+  int64_t  contentLength;                        // -1: no such header; more than an int holds: INT_MAX + 1
+  bool     chunked;
+  bool     close;
+  bool     keepAlive;
+  bool     expectContinue;
+  bool     host;
+} Framing;
+
+
+
+// -----------------------------------------------------------------------------
+//
 // lineEnd - find the end of a line, tolerating a bare LF
 //
 // Returns the start of the NEXT line and sets *lenP to the length of this one
-// WITHOUT its terminator. NULL means the line has not fully arrived.
+// WITHOUT its terminator. NULL: the line has a CR that does not end it - what
+// comes after such a CR is a new line to some recipients and not to others.
 //
 // RFC 9112 § 2.2 requires CRLF and allows a recipient to accept a bare LF; we
 // accept it, because rejecting it turns a hand-typed curl or a netcat probe
 // into a parse error for no gain in correctness.
 //
-static char* lineEnd(char* buf, int len, int* lenP)
+// Only for lines known to be there whole: the header section's.
+//
+static inline char* lineEnd(char* line, char* end, int* lenP)
 {
-  char* p   = buf;
-  char* end = buf + len;
+  char* lf = (char*) memchr(line, '\n', end - line);
+  char* cr = (char*) memchr(line, '\r', lf - line);
 
-  while (p < end)
-  {
-    if (*p == '\n')
-    {
-      *lenP = (p > buf && p[-1] == '\r') ? (int) (p - buf - 1) : (int) (p - buf);
-      return p + 1;
-    }
-    p++;
-  }
+  if (cr == NULL)
+    *lenP = (int) (lf - line);
+  else if (cr == lf - 1)
+    *lenP = (int) (cr - line);
+  else
+    return NULL;
 
-  return NULL;
+  return lf + 1;
 }
 
 
@@ -69,128 +107,199 @@ static char* lineEnd(char* buf, int len, int* lenP)
 //
 // requestLine - "METHOD <path>[?<query>] HTTP/1.x"
 //
-static CorHttpStatus requestLine(CorHttpConn* connP, char* line, int lineLen)
+// The version is optional. White space inside of the path or the query, or
+// anything behind the version, is not guessed at (RFC 9112 § 3.2).
+//
+static bool requestLine(CorHttpConn* connP, char* line, int lineLen)
 {
   char* p     = line;
   char* end   = line + lineLen;
-  char* start = p;
 
-  while ((p < end) && (*p != ' '))
+  while ((p < end) && (tokenChar[(unsigned char) *p] != 0))
     p++;
 
-  if (p == end)
-    return CorHttpParseError;
+  if ((p == line) || (p == end) || (*p != ' '))
+    return false;
 
-  connP->method.s   = start;
-  connP->method.len = (int) (p - start);
-  *p = 0;
-  p++;
+  connP->method.s   = line;
+  connP->method.len = (int) (p - line);
 
   while ((p < end) && (*p == ' '))
     p++;
 
-  start = p;
-  while ((p < end) && (*p != ' ') && (*p != '?'))
+  connP->path.s = p;
+  while ((p < end) && ((unsigned char) *p > ' ') && (*p != '?') && (*p != 0x7f))
     p++;
-
-  connP->path.s   = start;
-  connP->path.len = (int) (p - start);
+  connP->path.len = (int) (p - connP->path.s);
 
   if ((p < end) && (*p == '?'))
   {
-    *p = 0;
     p++;
 
     connP->query.s = p;
-    while ((p < end) && (*p != ' '))
+    while ((p < end) && ((unsigned char) *p > ' ') && (*p != 0x7f))
       p++;
     connP->query.len = (int) (p - connP->query.s);
   }
 
-  if (p < end)
-  {
-    *p = 0;
-    p++;
-  }
+  if ((p < end) && (*p != ' '))                  // a control character
+    return false;
 
   while ((p < end) && (*p == ' '))
     p++;
+  while ((end > p) && (end[-1] == ' '))
+    end--;
 
   connP->version.s   = p;
   connP->version.len = (int) (end - p);
 
-  //
-  // Terminate the last field on the line, whichever it turned out to be. The
-  // loops above only write a NUL where they found a SPACE, so a truncated
-  // request line - "GET /x", no version - would leave the path running into
-  // the CRLF and the headers after it. The byte written over is the line
-  // terminator, and lineEnd() has already handed the caller the start of the
-  // next line, so there is nothing left that needs it.
-  //
-  *end = 0;
+  if (connP->version.len == 0)
+    return true;
 
-  //
-  // HTTP/1.1 is keep-alive unless it says otherwise; 1.0 is the reverse. The
-  // Connection header, parsed below, overrides either way.
-  //
-  if ((connP->version.len >= 8) && (memcmp(connP->version.s, "HTTP/1.0", 8) == 0))
-    connP->keepAlive = false;
-
-  return CorHttpOk;
+  return (connP->version.len == 8) && (memcmp(p, "HTTP/1.", 7) == 0) && (p[7] >= '0') && (p[7] <= '9');
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// header - one "Key: value" line
+// headerLine - "Key: value", without the white space around the value
 //
-static CorHttpStatus header(CorHttpConn* connP, char* line, int lineLen)
+// No white space before the colon (RFC 9112 § 5.1), and none at the start of
+// the line: that is a line folded into the one before it (§ 5.2).
+//
+static inline bool headerLine(char* line, int lineLen, CorHttpSlice* keyP, CorHttpSlice* valueP)
 {
-  char* colon = (char*) memchr(line, ':', lineLen);
+  char* p   = line;
+  char* end = line + lineLen;
 
-  if (colon == NULL)
-    return CorHttpParseError;
+  while ((p < end) && (tokenChar[(unsigned char) *p] != 0))
+    p++;
 
-  //
-  // Past the limit the line is still CONSUMED and only dropped - stopping here
-  // would leave the rest of the request unparsed and the body at the wrong
-  // offset. The flag lets the caller answer 431 instead of silently serving a
-  // request whose headers it never saw.
-  //
-  if (connP->headers >= COR_HTTP_MAX_HEADERS)
+  if ((p == line) || (p == end) || (*p != ':'))
+    return false;
+
+  keyP->s   = line;
+  keyP->len = (int) (p - line);
+
+  p++;
+  while ((p < end) && ((*p == ' ') || (*p == '\t')))
+    p++;
+  while ((end > p) && ((end[-1] == ' ') || (end[-1] == '\t')))
+    end--;
+
+  valueP->s   = p;
+  valueP->len = (int) (end - p);
+
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// contentLength - digits and nothing else; the same header again must say the same
+//
+static bool contentLength(Framing* framingP, CorHttpSlice* valueP)
+{
+  int64_t length = 0;
+
+  if (valueP->len == 0)
+    return false;
+
+  for (int ix = 0; ix < valueP->len; ix++)
   {
-    connP->headersTruncated = true;
-    return CorHttpOk;
+    if ((valueP->s[ix] < '0') || (valueP->s[ix] > '9'))
+      return false;
+
+    length = length * 10 + (valueP->s[ix] - '0');
+    if (length > INT_MAX)
+      length = (int64_t) INT_MAX + 1;            // too long, however long it is
   }
 
-  CorHttpKeyValue* kvP = &connP->header[connP->headers];
+  if ((framingP->contentLength != -1) && (framingP->contentLength != length))
+    return false;
 
-  kvP->key.s   = line;
-  kvP->key.len = (int) (colon - line);
-  *colon = 0;
+  framingP->contentLength = length;
+  return true;
+}
 
-  char* value = colon + 1;
-  while ((*value == ' ') || (*value == '\t'))
-    value++;
 
-  kvP->value.s   = value;
-  kvP->value.len = lineLen - (int) (value - line);
-  value[kvP->value.len] = 0;
 
-  connP->headers++;
+// -----------------------------------------------------------------------------
+//
+// connectionOptions - the "close" and "keep-alive" of a Connection header, a comma-separated list
+//
+static void connectionOptions(Framing* framingP, CorHttpSlice* valueP)
+{
+  char* p   = valueP->s;
+  char* end = valueP->s + valueP->len;
 
-  if ((kvP->key.len == 14) && (strncasecmp(kvP->key.s, "Content-Length", 14) == 0))
-    connP->contentLength = atoi(kvP->value.s);
-  else if ((kvP->key.len == 10) && (strncasecmp(kvP->key.s, "Connection", 10) == 0))
+  while (p < end)
   {
-    if (strncasecmp(kvP->value.s, "close", 5) == 0)
-      connP->keepAlive = false;
-    else if (strncasecmp(kvP->value.s, "keep-alive", 10) == 0)
-      connP->keepAlive = true;
+    while ((p < end) && ((*p == ' ') || (*p == '\t') || (*p == ',')))
+      p++;
+
+    char* option = p;
+
+    while ((p < end) && (*p != ' ') && (*p != '\t') && (*p != ','))
+      p++;
+
+    if ((p - option == 5) && (strncasecmp(option, "close", 5) == 0))
+      framingP->close = true;
+    else if ((p - option == 10) && (strncasecmp(option, "keep-alive", 10) == 0))
+      framingP->keepAlive = true;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// framingHeader - is this one of the headers that the framing depends on? false: it is, and it is refused
+//
+// The body is either as long as Content-Length says or chunked. No other
+// transfer coding is known here, and none is combined with chunked.
+//
+static inline bool framingHeader(Framing* framingP, CorHttpSlice* keyP, CorHttpSlice* valueP)
+{
+  switch (keyP->len)
+  {
+  case 4:
+    if (strncasecmp(keyP->s, "Host", 4) == 0)
+    {
+      if (framingP->host == true)
+        return false;                            // RFC 9112 § 3.2: which of the two?
+      framingP->host = true;
+    }
+    break;
+
+  case 6:
+    if ((strncasecmp(keyP->s, "Expect", 6) == 0) && (valueP->len == 12) && (strncasecmp(valueP->s, "100-continue", 12) == 0))
+      framingP->expectContinue = true;
+    break;
+
+  case 10:
+    if (strncasecmp(keyP->s, "Connection", 10) == 0)
+      connectionOptions(framingP, valueP);
+    break;
+
+  case 14:
+    if (strncasecmp(keyP->s, "Content-Length", 14) == 0)
+      return contentLength(framingP, valueP);
+    break;
+
+  case 17:
+    if (strncasecmp(keyP->s, "Transfer-Encoding", 17) == 0)
+    {
+      if ((framingP->chunked == true) || (valueP->len != 7) || (strncasecmp(valueP->s, "chunked", 7) != 0))
+        return false;
+      framingP->chunked = true;
+    }
+    break;
   }
 
-  return CorHttpOk;
+  return true;
 }
 
 
@@ -293,22 +402,31 @@ static void uriParams(CorHttpConn* connP)
 // headerSectionEnd - first byte after the blank line, or NULL if it has not arrived
 //
 // Reads only. Accepts CRLFCRLF and LFLF, and the mixed forms in between, for
-// the same reason lineEnd() does.
+// the same reason lineEnd() does. What has been searched is not searched again
+// when more has arrived (connP->scanned).
 //
-static char* headerSectionEnd(char* buf, int len)
+static char* headerSectionEnd(CorHttpConn* connP, char* buf, char* end)
 {
-  for (int ix = 0; ix < len; ix++)
+  char* p = connP->buf + connP->scanned;
+
+  if (p < buf)
+    p = buf;
+
+  while ((p = (char*) memchr(p, '\n', end - p)) != NULL)
   {
-    if (buf[ix] != '\n')
-      continue;
+    if ((p + 1 < end) && (p[1] == '\n'))
+      return p + 2;
 
-    if ((ix + 1 < len) && (buf[ix + 1] == '\n'))
-      return &buf[ix + 2];
+    if ((p + 2 < end) && (p[1] == '\r') && (p[2] == '\n'))
+      return p + 3;
 
-    if ((ix + 2 < len) && (buf[ix + 1] == '\r') && (buf[ix + 2] == '\n'))
-      return &buf[ix + 3];
+    if (p + 2 >= end)
+      break;                                     // its next line is not here yet: from this LF on, next time
+
+    p++;
   }
 
+  connP->scanned = (int) (((p != NULL) ? p : end) - connP->buf);
   return NULL;
 }
 
@@ -316,132 +434,249 @@ static char* headerSectionEnd(char* buf, int len)
 
 // -----------------------------------------------------------------------------
 //
-// contentLengthPeek - the declared body length, without touching the buffer
+// chunkLine - a line of a chunked body: CRLF, no bare LF, and not longer than anybody needs
 //
-// -1 when the header is absent, which is not the same as 0: absent means "no
-// body", 0 means "a body of no bytes", and only the first is allowed to be a
-// GET. The caller keeps the distinction.
-//
-// Matched at a line start only, so a "Content-Length" appearing inside another
-// header's VALUE cannot be mistaken for the header itself.
-//
-static int contentLengthPeek(char* buf, char* headerEnd)
+static CorHttpStatus chunkLine(char* line, char* end, int* lenP)
 {
-  static const char  name[]  = "content-length";
-  const int          nameLen = sizeof(name) - 1;
-  char*              p       = buf;
+  char* lf = (char*) memchr(line, '\n', end - line);
 
-  // Past the request line - a request line cannot carry a header.
-  while ((p < headerEnd) && (*p != '\n'))
-    p++;
+  if (lf == NULL)
+    return (end - line > 8192) ? CorHttpParseError : CorHttpAgain;
 
-  while (p < headerEnd)
-  {
-    p++;                                         // step over the newline, onto a header name
+  if ((lf == line) || (memchr(line, '\r', lf - line) != lf - 1))
+    return CorHttpParseError;
 
-    if ((headerEnd - p) < nameLen + 1)
-      break;
-
-    if (strncasecmp(p, name, nameLen) == 0)
-    {
-      char* v = p + nameLen;
-
-      while ((v < headerEnd) && ((*v == ' ') || (*v == '\t')))
-        v++;
-
-      if ((v < headerEnd) && (*v == ':'))
-      {
-        v++;
-        while ((v < headerEnd) && ((*v == ' ') || (*v == '\t')))
-          v++;
-
-        return atoi(v);                          // atoi stops at the CR; nothing is written
-      }
-    }
-
-    while ((p < headerEnd) && (*p != '\n'))
-      p++;
-  }
-
-  return -1;
+  *lenP = (int) (lf - line) - 1;
+  return CorHttpOk;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// expectContinuePeek - did the client ask to be told to go ahead?
+// chunkSize - "<hex digits>[;extensions]"; the extensions are not used
 //
-// Read-only, like contentLengthPeek and for the same reason: it runs while the
-// request is still incomplete, and writing into the buffer before it is whole
-// is what the note at the top of this file is about.
-//
-static bool expectContinuePeek(char* buf, char* headerEnd)
+static CorHttpStatus chunkSize(char* line, int lineLen, int* sizeP)
 {
-  static const char  name[]  = "expect";
-  const int          nameLen = sizeof(name) - 1;
-  char*              p       = buf;
+  int64_t size = 0;
+  int     ix   = 0;
 
-  while ((p < headerEnd) && (*p != '\n'))       // past the request line
-    p++;
-
-  while (p < headerEnd)
+  for (; ix < lineLen; ix++)
   {
-    p++;
+    char c = line[ix];
+    int  digit;
 
-    if ((headerEnd - p) < nameLen + 1)
-      break;
+    if      ((c >= '0') && (c <= '9'))  digit = c - '0';
+    else if ((c >= 'a') && (c <= 'f'))  digit = c - 'a' + 10;
+    else if ((c >= 'A') && (c <= 'F'))  digit = c - 'A' + 10;
+    else                                break;
 
-    if (strncasecmp(p, name, nameLen) == 0)
-    {
-      char* v = p + nameLen;
-
-      while ((v < headerEnd) && ((*v == ' ') || (*v == '\t')))
-        v++;
-
-      if ((v < headerEnd) && (*v == ':'))
-      {
-        v++;
-        while ((v < headerEnd) && ((*v == ' ') || (*v == '\t')))
-          v++;
-
-        if (((headerEnd - v) >= 12) && (strncasecmp(v, "100-continue", 12) == 0))
-          return true;
-      }
-    }
-
-    while ((p < headerEnd) && (*p != '\n'))
-      p++;
+    size = size * 16 + digit;
+    if (size > INT_MAX)
+      return CorHttpTooLarge;
   }
 
-  return false;
+  if (ix == 0)
+    return CorHttpParseError;
+
+  while ((ix < lineLen) && ((line[ix] == ' ') || (line[ix] == '\t')))
+    ix++;
+
+  if ((ix < lineLen) && (line[ix] != ';'))
+    return CorHttpParseError;
+
+  *sizeP = (int) size;
+  return CorHttpOk;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// corHttpParse -
+// chunksCheck - is the chunked body whole? Reads only
 //
-CorHttpStatus corHttpParse(CorHttpConn* connP)
+// The chunks found whole are not looked at again when more has arrived (connP->chunkScanned: the
+// first of the others, from the start of the body).
+//
+static CorHttpStatus chunksCheck(CorHttpConn* connP, char* body, char* end, int64_t bytesMax)
 {
-  char*         buf = connP->buf;
-  char*         end = buf + connP->bufUsed;
-  char*         p   = buf;
-  char*         next;
-  int           lineLen;
-  CorHttpStatus s;
+  char* p = body + connP->chunkScanned;
+
+  while (true)
+  {
+    int           lineLen;
+    int           size;
+    CorHttpStatus s = chunkLine(p, end, &lineLen);
+
+    if ((s != CorHttpOk) || ((s = chunkSize(p, lineLen, &size)) != CorHttpOk))
+      return s;
+
+    p += lineLen + 2;
+
+    if (size == 0)
+      break;
+
+    if ((p - connP->buf) + (int64_t) size + 2 > bytesMax)
+      return CorHttpTooLarge;
+
+    if (end - p < (int64_t) size + 2)
+      return CorHttpAgain;
+
+    p += size;
+    if ((p[0] != '\r') || (p[1] != '\n'))
+      return CorHttpParseError;
+
+    p += 2;
+    connP->chunkScanned = (int) (p - body);
+  }
 
   //
-  // Step one, read-only: is the whole request here? Until it is, not a byte of
-  // the buffer may be modified - see the note at the top of this file.
+  // The trailer section: header lines, checked and dropped (RFC 9110 § 6.5.1), up to an empty one
   //
-  char* headerEnd = headerSectionEnd(buf, connP->bufUsed);
+  char* trailers = p;
 
-  if (headerEnd == NULL)
-    return CorHttpAgain;
+  while (true)
+  {
+    CorHttpSlice  key;
+    CorHttpSlice  value;
+    int           lineLen;
+    CorHttpStatus s = chunkLine(p, end, &lineLen);
 
-  int declaredLength = contentLengthPeek(buf, headerEnd);
+    if (s != CorHttpOk)
+      return s;
+
+    if (lineLen == 0)
+      break;
+
+    if ((headerLine(p, lineLen, &key, &value) == false) || (p - trailers > 8192))
+      return CorHttpParseError;
+
+    p += lineLen + 2;
+  }
+
+  connP->requestEnd = (int) (p + 2 - connP->buf);
+  return CorHttpOk;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// chunksJoin - the chunks of a checked body moved together, over their size lines: one body, in place
+//
+static void chunksJoin(CorHttpConn* connP, char* body)
+{
+  char* from = body;
+  char* to   = body;
+
+  while (true)
+  {
+    char* lf   = (char*) memchr(from, '\n', connP->buf + connP->requestEnd - from);
+    int   size = 0;
+
+    chunkSize(from, (int) (lf - 1 - from), &size);
+    if (size == 0)
+      break;
+
+    memmove(to, lf + 1, size);
+    to   += size;
+    from  = lf + 1 + size + 2;
+  }
+
+  if (to > body)
+  {
+    connP->body.s   = body;
+    connP->body.len = (int) (to - body);
+    *to = 0;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// requestRead - the header section checked and recorded, the end of the request found. Nothing is written
+//
+static CorHttpStatus requestRead(CorHttpConn* connP, char* buf, char* headerEnd, char* end, bool* chunkedP)
+{
+  Framing framing = { -1, false, false, false, false, false };
+  int     lineLen;
+  char*   line    = buf;
+  char*   next    = lineEnd(line, headerEnd, &lineLen);
+
+  if ((next == NULL) || (requestLine(connP, line, lineLen) == false))
+    return CorHttpParseError;
+
+  while (true)
+  {
+    CorHttpSlice key;
+    CorHttpSlice value;
+
+    line = next;
+    next = lineEnd(line, headerEnd, &lineLen);
+
+    if (next == NULL)
+      return CorHttpParseError;
+
+    if (lineLen == 0)                            // the empty line that ends the header section
+      break;
+
+    if ((headerLine(line, lineLen, &key, &value) == false) || (framingHeader(&framing, &key, &value) == false))
+      return CorHttpParseError;
+
+    //
+    // Past the limit the line is still CHECKED and only dropped - stopping here would miss what it says
+    // about the body. The flag lets the caller answer 431 instead of silently serving a request whose
+    // headers it never saw.
+    //
+    if (connP->headers >= COR_HTTP_MAX_HEADERS)
+    {
+      connP->headersTruncated = true;
+      continue;
+    }
+
+    connP->header[connP->headers].key   = key;
+    connP->header[connP->headers].value = value;
+    connP->headers++;
+  }
+
+  //
+  // HTTP/1.1 is keep-alive unless it says otherwise; 1.0 is the reverse.
+  //
+  bool http10 = (connP->version.len == 8) && (connP->version.s[7] == '0');
+
+  connP->keepAlive  = (framing.close == false) && ((http10 == false) || (framing.keepAlive == true));
+  connP->requestEnd = (int) (headerEnd - connP->buf);        // no body: the request ends with its blank line
+
+  //
+  // The most bytes that a request can have: what its buffer may grow to (corHttpConnBufGrow)
+  //
+  int     cap      = (connP->serverP != NULL) ? connP->serverP->maxRequestSize : 0;
+  int64_t bytesMax = (cap <= 0) ? INT_MAX - 2 : (cap > connP->bufSize - 2) ? cap : connP->bufSize - 2;
+
+  *chunkedP = framing.chunked;
+
+  if (framing.chunked == true)
+  {
+    //
+    // RFC 9112 § 6.1: with a Content-Length as well it is a request with two ends; HTTP/1.0 has no chunks, and
+    // what passed it on may not have seen them
+    //
+    if ((framing.contentLength != -1) || (http10 == true) || (connP->version.len == 0))
+      return CorHttpParseError;
+
+    CorHttpStatus s = chunksCheck(connP, headerEnd, end, bytesMax);
+
+    if (s == CorHttpAgain)
+      connP->expectContinue = framing.expectContinue;
+
+    return s;
+  }
+
+  if (framing.contentLength == -1)
+    return CorHttpOk;
+
+  connP->contentLength = (framing.contentLength > INT_MAX) ? INT_MAX : (int) framing.contentLength;
 
   //
   // A body the server has already decided it will not accept is not read at
@@ -453,13 +688,17 @@ CorHttpStatus corHttpParse(CorHttpConn* connP)
   // would be read as the start of the next request. So it is answered and
   // closed, which is what `Connection: close` on that answer says.
   //
-  if ((connP->serverP != NULL) && (connP->serverP->maxRequestSize > 0) &&
-      (declaredLength > connP->serverP->maxRequestSize))
+  if ((cap > 0) && (framing.contentLength > cap))
   {
     connP->bodyRefused = true;
     connP->keepAlive   = false;
+    return CorHttpOk;
   }
-  else if ((declaredLength > 0) && ((int) (end - headerEnd) < declaredLength))
+
+  if (connP->requestEnd + framing.contentLength > bytesMax)
+    return CorHttpTooLarge;
+
+  if (end - headerEnd < framing.contentLength)
   {
     //
     // The headers are all here and the body is not - which is exactly the
@@ -467,72 +706,103 @@ CorHttpStatus corHttpParse(CorHttpConn* connP)
     // answer before it sends one. Say so on the way out; the loop does the
     // writing. Forgetting this does not fail, it STALLS: curl waits a second
     // and sends the body anyway, so the symptom is a suite that passes slowly.
+    // (An HTTP/1.0 client does not know the interim answer: RFC 9110 § 10.1.1.)
     //
-    if (expectContinuePeek(buf, headerEnd) == true)
-      connP->expectContinue = true;
-
+    connP->expectContinue = (framing.expectContinue == true) && (http10 == false);
     return CorHttpAgain;
   }
 
-  //
-  // Step two, destructive, and reached exactly once per request.
-  //
-  connP->headers            = 0;
-  connP->uriParams          = 0;
-  connP->headersTruncated   = false;
-  connP->uriParamsTruncated = false;
-  connP->contentLength      = -1;
-  connP->body.s             = NULL;
-  connP->body.len           = 0;
-  connP->query.s            = NULL;
-  connP->query.len          = 0;
+  connP->requestEnd += connP->contentLength;
+  return CorHttpOk;
+}
 
-  next = lineEnd(p, connP->bufUsed, &lineLen);
-  if (next == NULL)
+
+
+// -----------------------------------------------------------------------------
+//
+// corHttpParse -
+//
+CorHttpStatus corHttpParse(CorHttpConn* connP)
+{
+  char* buf = connP->buf;
+  char* end = buf + connP->bufUsed;
+
+  corHttpRequestClear(connP);
+
+  //
+  // Empty lines ahead of the request line are skipped (RFC 9112 § 2.2): some clients end a body with a CRLF
+  // that is not part of it
+  //
+  while ((buf < end) && ((*buf == '\n') || ((*buf == '\r') && ((buf + 1 == end) || (buf[1] == '\n')))))
+    buf++;
+
+  //
+  // Step one, read-only: is the whole request here? Until it is, not a byte of
+  // the buffer may be modified - see the note at the top of this file.
+  //
+  char* headerEnd = headerSectionEnd(connP, buf, end);
+
+  if (headerEnd == NULL)
     return CorHttpAgain;
 
-  if ((s = requestLine(connP, p, lineLen)) != CorHttpOk)
-    return s;
+  connP->scanned = (int) (headerEnd - connP->buf) - 3;      // found at once if this is not the last look at it
 
-  p = next;
+  if (memchr(buf, 0, headerEnd - buf) != NULL)
+    return CorHttpParseError;
 
-  while (p < end)
+  bool          chunked = false;
+  CorHttpStatus s       = requestRead(connP, buf, headerEnd, end, &chunked);
+
+  if (s != CorHttpOk)
   {
-    next = lineEnd(p, (int) (end - p), &lineLen);
-    if (next == NULL)
-      return CorHttpAgain;
+    bool expectContinue = connP->expectContinue;
 
-    if (lineLen == 0)      // the empty line that ends the header section
-    {
-      p = next;
-      break;
-    }
+    corHttpRequestClear(connP);
+    connP->expectContinue = expectContinue;
+    return s;
+  }
 
-    if ((s = header(connP, p, lineLen)) != CorHttpOk)
-      return s;
+  //
+  // Step two: the terminators. Reached exactly once per request. Each is written over the byte behind its
+  // slice, a delimiter that is not needed any more.
+  //
+  connP->method.s[connP->method.len] = 0;
+  connP->path.s[connP->path.len]     = 0;
+  if (connP->query.s != NULL)
+    connP->query.s[connP->query.len] = 0;
+  connP->version.s[connP->version.len] = 0;
 
-    p = next;
+  for (int ix = 0; ix < connP->headers; ix++)
+  {
+    CorHttpKeyValue* kvP = &connP->header[ix];
+
+    kvP->key.s[kvP->key.len]     = 0;
+    kvP->value.s[kvP->value.len] = 0;
   }
 
   uriParams(connP);
 
-  connP->requestEnd = (int) (p - connP->buf);        // no body: the request ends with its blank line
-
-  if ((connP->contentLength > 0) && (connP->bodyRefused == false))
+  if (chunked == true)
+    chunksJoin(connP, headerEnd);
+  else if ((connP->contentLength > 0) && (connP->bodyRefused == false))
   {
-    if ((int) (end - p) < connP->contentLength)
-      return CorHttpAgain;
-
-    connP->body.s   = p;
+    connP->body.s   = headerEnd;
     connP->body.len = connP->contentLength;
-    connP->requestEnd = (int) (p - connP->buf) + connP->contentLength;
 
     //
-    // Terminate the body too. It is the last thing in the buffer, and the byte
-    // after it is inside the allocation - corHttpConnBufGrow keeps one spare
-    // for exactly this - so a caller can hand the body to a JSON parser that
-    // expects a C string without copying it first.
+    // Terminate the body too, so that a caller can hand it to a JSON parser that expects a C string without
+    // copying it first. The byte behind it is inside the allocation - corHttpConnBufGrow keeps one spare for
+    // exactly this. If it is taken - the client sent more than the request - what is there moves up by one.
     //
+    int behind = connP->bufUsed - connP->requestEnd;
+
+    if (behind > 0)
+    {
+      memmove(&connP->body.s[connP->body.len + 1], &connP->body.s[connP->body.len], behind);
+      connP->bufUsed++;
+      connP->requestEnd++;
+    }
+
     connP->body.s[connP->body.len] = 0;
   }
 

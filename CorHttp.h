@@ -126,7 +126,7 @@ typedef struct CorHttpConn
   CorHttpSlice         path;
   CorHttpSlice         query;
   CorHttpSlice         version;
-  CorHttpSlice         body;
+  CorHttpSlice         body;                     // a chunked one: joined
 
   CorHttpKeyValue      header[COR_HTTP_MAX_HEADERS];
   int                  headers;
@@ -159,6 +159,8 @@ typedef struct CorHttpConn
   // upgrade, the first bytes of the new protocol. Set by the parser.
   //
   int                  requestEnd;
+  int                  scanned;                  // internal: the parser found no end of the header section before here
+  int                  chunkScanned;             // internal: the chunks before here, from the start of the body, are whole
 
   //
   // An upgrade the callback accepted (corHttpUpgrade): who gets the socket once the 101 is written
@@ -172,6 +174,7 @@ typedef struct CorHttpConn
   bool                 inCallback;               // internal: inside requestCb - see corHttpResumeHere
   bool                 suspendedHere;            // internal: a coroutine of this loop owns it (corHttpSuspendHere)
   bool                 eventsMissed;             // internal: events came while suspendedHere - re-armed to see them again
+  uint32_t             turn;                     // internal: the turn of the loop it was accepted in
   uint32_t             armed;                    // internal: the epoll interest set now (0: not in the set)
   int                  requests;                 // served on this connection
   uint64_t             lastActivity;             // CLOCK_MONOTONIC ms, for the idle sweep
@@ -246,6 +249,8 @@ typedef struct CorHttpServer
   int                  connPoolSize;
   int                  connPoolUsed;             // the slots set up so far: [0, connPoolUsed) - the rest untouched
   int                  activeConns;
+  uint32_t             turn;                     // internal: counts the turns of the loop (one epoll_wait each)
+  bool                 acceptPaused;             // internal: the listener is out of the epoll until the next sweep
 
   CorHttpRequestCb     requestCb;
   CorHttpDoneCb        doneCb;                   // optional; see CorHttpDoneCb

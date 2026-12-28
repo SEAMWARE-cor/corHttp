@@ -45,7 +45,10 @@ extern void           corHttpConnPut(CorHttpServer* serverP, CorHttpConn* connP)
 // corHttpConnReset     - between two requests on the SAME connection
 extern void           corHttpConnReset(CorHttpConn* connP);
 
-// corHttpConnBufGrow   - make room for at least 'need' more bytes
+// corHttpRequestClear  - what the parser records, back to nothing
+extern void           corHttpRequestClear(CorHttpConn* connP);
+
+// corHttpConnBufGrow   - make room for 'need' more bytes - or as many as the server's cap leaves, CorHttpTooLarge: none
 extern CorHttpStatus  corHttpConnBufGrow(CorHttpServer* serverP, CorHttpConn* connP, int need);
 
 // corHttpParse         - CorHttpAgain until the whole request has arrived

@@ -35,8 +35,18 @@ there, return "need more" — cannot work when the parser terminates in place:
 terminating a header value overwrites the byte after it, which is the CR of its
 own CRLF, but for a sender using a bare LF *is* the line terminator. The
 re-parse after the next read then never finds the end of that line and the
-request hangs. A read-only scan decides completeness first; the destructive
-parse runs exactly once.
+request hangs. So the request is checked, and its end found, without writing;
+the terminators are put in exactly once, when the last byte is there.
+
+**A request with an unclear end is refused** (400, and the connection is closed).
+A proxy in front reads the request too, and where the two would disagree about
+its end, a client could hide a second request in the first. The body is as long
+as `Content-Length` says - digits, one value - or `Transfer-Encoding: chunked`,
+and never both; a chunked body reaches the callback joined, like any other. White
+space before a header's colon, a folded header line, a CR that ends no line, a
+NUL, a second `Host` and a request line of anything but method, target and
+version are refused as well (RFC 9112). A bare LF is accepted as a line end in
+the header section, not in a chunked body.
 
 **Edge-triggered epoll, one thread.** Level triggering re-reports a readable
 socket until it is drained; edge triggering reports the transition once, so
@@ -94,7 +104,8 @@ callback with `bodyRefused` set and no body, so the answer is the caller's own �
 with whatever error document it wants to send — rather than a bare status from
 here. The connection is not reusable afterwards (the rest of the body is still
 arriving) and is closed, which is what the `Connection: close` on that answer
-says. Only a client that *lies* about its length reaches the buffer limit.
+says. A request that only its headers take over the limit, and a chunked body
+that grows over it, are answered with a bare `413` from here.
 
 **A body that is not in memory: a file, or a stream.** An ordinary response is
 one buffer, rendered and written whole. Two kinds of body are not:
@@ -124,9 +135,11 @@ differ only where they must (`Content-Length` of the file's part,
 ## Not implemented
 
 **HTTP pipelining.** A second request arriving in the same packet as the first
-is dropped rather than answered. No client this serves pipelines — curl does
-not, browsers disabled it — and doing it properly means driving the read loop
-from the response side.
+is not answered: the response to the first says `Connection: close`, and the
+client sends the second again on a new connection. No client this serves
+pipelines — curl does not, browsers disabled it. A request that arrives while the
+response before it is being written waits in the socket for its turn; behind a
+file or a stream it is dropped, and the connection closes with that response.
 
 **TLS.** There is no HTTPS listener. The intended deployment puts a proxy in
 front, and a server that quietly served an unencrypted port when asked for TLS
