@@ -1,5 +1,5 @@
 //
-// FILE            corHttpTest.c
+// FILE            corHttpEcho.c
 //
 // AUTHOR          Ken Zangelin
 //
@@ -13,8 +13,8 @@
 // gets subtly wrong, and a test that only checked "200 OK" would pass with all
 // of them empty.
 //
-// Build:  make corHttpTest
-// Run:    ./corHttpTest [port]
+// Build:  make corHttpEcho
+// Run:    ./corHttpEcho [port]
 //
 #include <signal.h>                              // signal
 #include <stdio.h>                               // printf, snprintf
@@ -96,7 +96,7 @@ int main(int argC, char* argV[])
     return 1;
   }
 
-  printf("corHttpTest listening on %d\n", port);
+  printf("corHttpEcho listening on %d\n", port);
   fflush(stdout);
 
   corHttpServe(&server);
