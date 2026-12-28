@@ -32,13 +32,14 @@ jobs:
         with:
           path: corHttp                 # -I.. and "corHttp/<header>": the directory's name is part of the build
 
+      # before the libraries: with its header there, corBase's coroutines tell it of their stacks
+      - name: valgrind
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+
       - name: The libraries it links
         run: |
           for lib in corBase corAlloc; do git clone -q --depth 1 https://github.com/SEAMWARE-cor/$lib ../$lib; done
           for lib in corBase corAlloc; do make -j4 -C ../$lib all; done
-
-      - name: valgrind
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
 
       - name: Build - debug, release
         run: make -j4 all && make -j4 BUILD=release all
