@@ -485,7 +485,8 @@ extern void           corHttpResponseFile(CorHttpConn* connP, int fd, int64_t of
 //
 //   corHttpStreamWrite(streamP, data, len)   from ANY thread: the bytes are copied and queued, and the
 //                                            loop writes them as one chunk. false: the client is gone
-//                                            (or the stream is over) - nothing more will reach it.
+//                                            (or the stream is over, or out of memory) - nothing more
+//                                            will reach it.
 //   corHttpStreamEnd(streamP)                from any thread, exactly once - also after a write said
 //                                            false: the last chunk, and the handle is released. Not
 //                                            used after this.
