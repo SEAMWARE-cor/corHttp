@@ -132,7 +132,7 @@ bool corHttpStreamWrite(CorHttpStream* sP, const char* data, int len)
 
   bool ok = true;
 
-  if (sP->len + len > COR_HTTP_STREAM_PENDING_MAX)
+  if (len > COR_HTTP_STREAM_PENDING_MAX - sP->len)
   {
     sP->overflow = true;                         // the loop disconnects the client
     ok           = false;
@@ -146,17 +146,23 @@ bool corHttpStreamWrite(CorHttpStream* sP, const char* data, int len)
         size *= 2;
 
       char* buf = (char*) realloc(sP->buf, size);
-      if (buf == NULL)
+      if (buf != NULL)
       {
-        pthread_mutex_unlock(&sP->mutex);
-        return false;
+        sP->buf  = buf;
+        sP->size = size;
       }
-      sP->buf  = buf;
-      sP->size = size;
+      else
+      {
+        sP->overflow = true;                     // a hole in the body is worse than its end: disconnected too
+        ok           = false;
+      }
     }
 
-    memcpy(&sP->buf[sP->len], data, len);
-    sP->len += len;
+    if (ok == true)
+    {
+      memcpy(&sP->buf[sP->len], data, len);
+      sP->len += len;
+    }
   }
 
   bool doWake = wakeNeeded(sP);

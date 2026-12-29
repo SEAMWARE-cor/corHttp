@@ -137,8 +137,11 @@ void corHttpConnPoolRelease(CorHttpServer* serverP)
       connP->fd = -1;
     }
 
-    if (connP->state != COR_HTTP_CONN_FREE)       // a free one has none - and one never initialised has fileFd 0
+    if (connP->state != COR_HTTP_CONN_FREE)       // the request still on it: a free one has none
+    {
       corHttpBodyRelease(connP);
+      corAllocBufferReset(&connP->alloc, false);
+    }
   }
 
   free(serverP->connPool);

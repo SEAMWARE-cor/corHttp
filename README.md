@@ -137,17 +137,13 @@ would be worse than one that has none.
 ```console
 make            # libcorHttp.a, libcorHttp.so
 make di         # ... and install
-make corHttpTest
-make listenTest  # bind address and SO_REUSEPORT
-make streamTest  # a file body and a streamed body (chunked, from another thread, a client gone or behind)
 ```
 
-`corHttpTest` is a server that echoes back what it parsed — method, path, query,
-a chosen header, the parameter count, the body length. A test that only checked
-for `200 OK` would pass with every one of those empty.
+`corHttpEcho`, built with the library, is a server that echoes back what it parsed —
+method, path, query, a chosen header, the parameter count, the body length.
 
 ```console
-$ ./corHttpTest 1041 &
+$ ./corHttpEcho 1041 &
 $ curl "localhost:1041/ngsi-ld/v1/entities?type=T&limit=5&local"
 {"method":"GET","path":"/ngsi-ld/v1/entities","query":"type=T&limit=5&local",
  "headers":3,"uriParams":3,"accept":"*/*","limit":"5","bodyLen":0}
@@ -184,3 +180,18 @@ siblings, sources compile with `-I..` and consumers link
 ## Licence
 
 Apache 2.0. See [LICENSE](LICENSE).
+
+## Unit tests
+
+```sh
+make test                  # build and run them: obj/<build>/corHttpTest
+make test T=<text>         # only those with the text in their name (<file>.<test>)
+make test-san              # under the address and undefined-behaviour sanitizers
+make test-valgrind         # under valgrind: an error or a leak fails the test it is in
+make coverage              # the lines of each source file, and how many of them the tests ran
+make arm64-test            # built for aarch64, run under QEMU
+```
+
+The tests are in `test/`, on corBase's runner (corBase's README, "Unit tests"); `test/mocks.h` has the functions a test can
+replace. They link the sibling libraries (`../corAlloc`, `../corBase`), built. CI runs all of this for every pull request, on x86-64 and ARM, and the
+tests on macOS.

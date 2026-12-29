@@ -753,7 +753,8 @@ static void responseSend(CorHttpServer* serverP, CorHttpConn* connP)
 
   if (s == CorHttpAgain)
   {
-    connP->state = COR_HTTP_CONN_WRITING;
+    connP->state        = COR_HTTP_CONN_WRITING;
+    connP->lastActivity = corHttpNowMs();
     epollSet(serverP, connP, EPOLLIN | EPOLLOUT, EPOLL_CTL_MOD);
     return;
   }
@@ -811,11 +812,11 @@ static void responseDone(CorHttpServer* serverP, CorHttpConn* connP)
     return;
   }
 
-  connP->holdable = (connP->keepAlive == true) && (serverP->keepAliveTimeout != 0);
+  connP->holdable = connP->keepAlive;
   requestDone(serverP, connP);
   connP->holdable = false;
 
-  if ((connP->keepAlive == false) || (serverP->keepAliveTimeout == 0))
+  if (connP->keepAlive == false)
   {
     connClose(serverP, connP);
     return;
@@ -897,6 +898,9 @@ static void requestReady(CorHttpServer* serverP, CorHttpConn* connP)
     errorSend(serverP, connP, 431);
     return;
   }
+
+  if (serverP->keepAliveTimeout == 0)
+    connP->keepAlive = false;                    // and the response says so
 
   connP->statusCode = 0;
   connP->inCallback = true;
@@ -1165,7 +1169,10 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
     CorHttpStatus s = writeAll(connP);
 
     if (s == CorHttpAgain)
+    {
+      connP->lastActivity = corHttpNowMs();      // slow, not idle
       return;
+    }
 
     if (s != CorHttpOk)
     {
@@ -1179,35 +1186,7 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
         return;
     }
 
-    connP->requests++;
-    connP->lastActivity = corHttpNowMs();
-
-    if (connP->upgradeCb != NULL)
-    {
-      upgradeHand(serverP, connP);
-      return;
-    }
-
-    connP->holdable = connP->keepAlive;
-    requestDone(serverP, connP);
-    connP->holdable = false;
-
-    if (connP->keepAlive == false)
-    {
-      connClose(serverP, connP);
-      return;
-    }
-
-    corHttpConnReset(connP);
-
-    if (connP->held == true)
-    {
-      connHoldStart(serverP, connP);
-      return;
-    }
-
-    connP->state = COR_HTTP_CONN_READING;
-    readArm(serverP, connP);
+    responseDone(serverP, connP);
     return;
   }
 
@@ -1334,9 +1313,7 @@ CorHttpStatus corHttpInitOptions(CorHttpServer* serverP, unsigned short port, co
 
   if ((serverP->epollFd = epoll_create1(0)) < 0)
   {
-    if (serverP->listenFd != -1)
-      close(serverP->listenFd);
-    corHttpConnPoolRelease(serverP);
+    corHttpRelease(serverP);
     return CorHttpError;
   }
 

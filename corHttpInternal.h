@@ -83,7 +83,7 @@ typedef struct CorHttpStream
 
   bool                   ended;                  // the writer called corHttpStreamEnd
   bool                   gone;                   // the connection is over: writes are refused
-  bool                   overflow;               // the client fell COR_HTTP_STREAM_PENDING_MAX behind
+  bool                   overflow;               // the client fell COR_HTTP_STREAM_PENDING_MAX behind, or a write found no memory
   bool                   queued;                 // in the server's stream queue
 
   // The loop's

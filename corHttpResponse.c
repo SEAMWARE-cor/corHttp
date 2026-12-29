@@ -37,6 +37,7 @@
 //     the wrong rule - it is the status that decides.
 //
 #include <errno.h>                               // errno, EAGAIN, EINTR
+#include <limits.h>                              // INT_MAX
 #include <stdio.h>                               // snprintf
 #include <stdlib.h>                              // malloc, realloc
 #include <string.h>                              // memcpy, strcmp, strlen
@@ -71,6 +72,7 @@ static const char* reasonPhrase(int code)
   case 204: return "No Content";
   case 206: return "Partial Content";
   case 207: return "Multi-Status";
+  case 304: return "Not Modified";
   case 400: return "Bad Request";
   case 401: return "Unauthorized";
   case 403: return "Forbidden";
@@ -171,7 +173,7 @@ void corHttpResponseHeader(CorHttpConn* connP, const char* key, const char* valu
 void corHttpResponseBody(CorHttpConn* connP, char* body, int bodyLen)
 {
   connP->respBody    = body;
-  connP->respBodyLen = bodyLen;
+  connP->respBodyLen = ((body != NULL) && (bodyLen > 0)) ? bodyLen : 0;
 }
 
 
@@ -191,17 +193,18 @@ CorHttpStatus corHttpResponseRender(CorHttpConn* connP)
 
   //
   // 204 carries no representation at all, and no Content-Length to describe the
-  // one it does not have. 1xx likewise. Every other status gets one, zero
+  // one it does not have. 1xx and 304 likewise. Every other status gets one, zero
   // included.
   //
-  bool withLength = (connP->statusCode != 204) && (connP->statusCode >= 200);
+  bool withLength = (connP->statusCode != 204) && (connP->statusCode >= 200) && (connP->statusCode != 304);
 
   //
   // HEAD: the headers of the GET, and none of its body - Content-Length still
   // describes what a GET would have returned (RFC 9110 § 9.3.2). So the length
-  // is rendered and the bytes are not.
+  // is rendered and the bytes are not. Nor after a status that has no body: the
+  // client would take them for the start of the next response.
   //
-  bool bodyOut = (connP->method.s != NULL) && (strcmp(connP->method.s, "HEAD") != 0);
+  bool bodyOut = (withLength == true) && (connP->method.s != NULL) && (strcmp(connP->method.s, "HEAD") != 0);
 
   //
   // A body that is not in memory (corHttpStream.c): a file has its length, a stream has none - it goes
@@ -226,7 +229,7 @@ CorHttpStatus corHttpResponseRender(CorHttpConn* connP)
   // guessing and growing would mean a realloc in the middle of rendering, on
   // the one path that runs for every single response.
   //
-  int size = 64;                                 // status line, comfortably
+  int64_t size = 64;                             // status line, comfortably
 
   size += 40;                                    // Date
   size += 21;                                    // Connection: close / Connection: Upgrade
@@ -239,6 +242,9 @@ CorHttpStatus corHttpResponseRender(CorHttpConn* connP)
 
   if (bodyOut == true)
     size += connP->respBodyLen;
+
+  if (size > INT_MAX)
+    return CorHttpTooLarge;
 
   if (connP->writeBuf != NULL)
     free(connP->writeBuf);
@@ -304,7 +310,7 @@ CorHttpStatus corHttpResponseRender(CorHttpConn* connP)
   // HEAD, or a status that has no body: the file and the stream are let go of here - the file closed,
   // the stream's writes refused from now on
   //
-  if (((isFile == true) || (streamP != NULL)) && ((bodyOut == false) || (connP->statusCode == 204) || (connP->statusCode < 200)))
+  if (((isFile == true) || (streamP != NULL)) && (bodyOut == false))
     corHttpBodyRelease(connP);
 
   return CorHttpOk;
