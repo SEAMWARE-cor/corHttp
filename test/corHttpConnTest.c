@@ -161,6 +161,33 @@ COR_TEST(bufferGrows)
 }
 
 
+//
+// The buffer holds a request of the size of the cap, whatever the doubling makes of it - and no more
+//
+COR_TEST(bufferUpToTheCap)
+{
+  server.maxRequestSize = 20000;
+  corHttpConnPoolInit(&server, 1);
+
+  CorHttpConn* connP = corHttpConnGet(&server, -1);
+
+  connP->bufUsed = 16000;
+  COR_CHECK_INT(corHttpConnBufGrow(&server, connP, 1024), CorHttpOk);
+  COR_CHECK(connP->bufSize > 20000);
+  COR_CHECK(connP->bufSize < 20010);
+
+  connP->bufUsed = 20000;                                             // all of the request: room to see that no more comes
+  COR_CHECK_INT(corHttpConnBufGrow(&server, connP, 1024), CorHttpOk);
+  COR_CHECK(connP->bufSize - connP->bufUsed >= 2);
+
+  connP->bufUsed = connP->bufSize - 1;
+  COR_CHECK_INT(corHttpConnBufGrow(&server, connP, 1024), CorHttpTooLarge);
+
+  corHttpConnPut(&server, connP);
+  corHttpConnPoolRelease(&server);
+}
+
+
 #if defined(__linux__)    // mocks
 static size_t askedFor;
 
@@ -208,6 +235,31 @@ COR_TEST(outOfMemory)
   corHttpConnPut(&server, connP);
   corHttpConnPoolRelease(&server);
 }
+
+
+//
+// No cap: up to what an int counts
+//
+COR_TEST(bufferWithoutACap)
+{
+  corHttpConnPoolInit(&server, 1);
+
+  CorHttpConn* connP = corHttpConnGet(&server, -1);
+
+  reallocMock    = askedAndNone;
+  connP->bufUsed = 0x60000000;
+  connP->bufSize = 0x60000001;
+  COR_CHECK_INT(corHttpConnBufGrow(&server, connP, 1024), CorHttpOutOfMemory);
+  COR_CHECK_INT(askedFor, 0x7fffffff);
+  server.maxRequestSize = INT_MAX;
+  COR_CHECK_INT(corHttpConnBufGrow(&server, connP, 1024), CorHttpOutOfMemory);
+  COR_CHECK_INT(askedFor, 0x7fffffff);
+  connP->bufUsed = 0x7ffffffe;
+  connP->bufSize = 0x7fffffff;
+  COR_CHECK_INT(corHttpConnBufGrow(&server, connP, 1024), CorHttpTooLarge);
+  reallocMock = NULL;
+
+  corHttpConnPut(&server, connP);
+  corHttpConnPoolRelease(&server);
+}
 #endif  // mocks
-
-

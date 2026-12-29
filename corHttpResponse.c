@@ -327,6 +327,10 @@ CorHttpStatus corHttpResponseRender(CorHttpConn* connP)
 // delay is the visible symptom of forgetting it). It is a complete response of
 // its own on the wire, ahead of the real one.
 //
+// Not waited for: CorHttpAgain, and nothing sent, if the socket takes no more now -
+// the client that does not read what it was sent before goes on without it.
+// CorHttpError: the client is gone, or half of the answer is out and the rest is not.
+//
 CorHttpStatus corHttpContinueSend(CorHttpConn* connP)
 {
   static const char  continue100[] = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -339,10 +343,10 @@ CorHttpStatus corHttpContinueSend(CorHttpConn* connP)
 
     if (n < 0)
     {
-      if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
-        continue;                                // 25 bytes; the socket buffer will take them
       if (errno == EINTR)
         continue;
+      if (((errno == EAGAIN) || (errno == EWOULDBLOCK)) && (written == 0))
+        return CorHttpAgain;
       return CorHttpError;
     }
 

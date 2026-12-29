@@ -298,4 +298,55 @@ COR_TEST(renderOutOfMemory)
   corHttpResponseBody(connP, connP->buf, INT_MAX - 10);               // with its headers more than an int counts
   COR_CHECK_INT(corHttpResponseRender(connP), CorHttpTooLarge);
 }
+
+
+//
+// sendScripted - what send() does, one character a call: 'i' interrupted, 'a' would block, 'e' an error, a digit: takes that many
+//
+static const char* script;
+static char        sent[200];
+static int         sentLen;
+
+static ssize_t sendScripted(int fd, const void* buf, size_t size, int flags)
+{
+  (void) fd;
+  (void) size;
+  (void) flags;
+
+  char c = *script++;
+
+  if ((c >= '1') && (c <= '9'))
+  {
+    memcpy(&sent[sentLen], buf, c - '0');
+    sentLen += c - '0';
+    return c - '0';
+  }
+
+  errno = (c == 'i') ? EINTR : (c == 'a') ? EAGAIN : EIO;
+  return -1;
+}
+
+static CorHttpStatus continueScripted(const char* text)
+{
+  script  = text;
+  sentLen = 0;
+  request(GET);
+
+  CorHttpStatus s = corHttpContinueSend(connP);
+
+  COR_CHECK_INT(*script, 0);                                          // all of it used
+  return s;
+}
+
+
+COR_TEST(continueSendInPieces)
+{
+  sendMock = sendScripted;
+  COR_CHECK_INT(continueScripted("9i97"), CorHttpOk);
+  COR_CHECK_INT(sentLen, 25);
+  COR_CHECK(memcmp(sent, "HTTP/1.1 100 Continue\r\n\r\n", 25) == 0);
+  COR_CHECK_INT(continueScripted("a"),  CorHttpAgain);                // nothing of it is out: the client goes on without it
+  COR_CHECK_INT(continueScripted("9a"), CorHttpError);                // half of it is out: nothing can follow
+  COR_CHECK_INT(continueScripted("9e"), CorHttpError);
+}
 #endif  // mocks

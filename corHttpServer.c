@@ -32,7 +32,8 @@
 #include <arpa/inet.h>                          // inet_pton
 #include <netinet/in.h>                          // sockaddr_in, sockaddr_in6, INADDR_ANY
 #include <netinet/tcp.h>                         // TCP_NODELAY
-#include <pthread.h>                             // pthread_mutex_*
+#include <pthread.h>                             // pthread_mutex_*, pthread_sigmask
+#include <signal.h>                              // sigset_t, sigtimedwait, SIGPIPE
 #include <stdio.h>                               // snprintf
 #include <stdlib.h>                              // realloc, free
 #include <string.h>                              // memset, strerror
@@ -297,8 +298,48 @@ static void connTake(CorHttpServer* serverP, int fd)
     return;
   }
 
+  connP->turn = serverP->turn;                   // the events of this turn are not this connection's
+
   if (epollSet(serverP, connP, EPOLLIN, EPOLL_CTL_ADD) < 0)
     connClose(serverP, connP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// acceptFailed - accept4() gave no connection: the backlog is drained, or there is nothing to have one with
+//
+static void acceptFailed(CorHttpServer* serverP)
+{
+  if ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == ECONNABORTED))
+    return;
+
+  epoll_ctl(serverP->epollFd, EPOLL_CTL_DEL, serverP->listenFd, NULL);
+  serverP->acceptPaused = true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// listenerArm - the listener in the epoll set
+//
+// LEVEL-triggered, alone among the sockets here. Edge triggering
+// it would mean an accept loop that must drain the backlog perfectly or lose
+// a connection until the next one arrives; level triggering re-reports it,
+// which for the one fd that must never drop anything is worth the extra
+// wakeup.
+//
+static int listenerArm(CorHttpServer* serverP)
+{
+  struct epoll_event ev;
+
+  memset(&ev, 0, sizeof(ev));
+  ev.events   = EPOLLIN;
+  ev.data.ptr = NULL;                            // NULL = the listener
+
+  return epoll_ctl(serverP->epollFd, EPOLL_CTL_ADD, serverP->listenFd, &ev);
 }
 
 
@@ -312,6 +353,11 @@ static void connTake(CorHttpServer* serverP, int fd)
 // that took a single connection would leave the second waiting for a third to
 // arrive before it was noticed.
 //
+// Any other error is one that asking again does not help against: no descriptor
+// left (EMFILE), no memory. The connection stays in the backlog and the listener,
+// level-triggered, would report it again at once, and again - so it is left out of
+// the epoll until the next sweep, a second later at most.
+//
 static void acceptAll(CorHttpServer* serverP)
 {
   while (true)
@@ -320,10 +366,9 @@ static void acceptAll(CorHttpServer* serverP)
 
     if (fd < 0)
     {
-      if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
-        break;
       if (errno == EINTR)
         continue;
+      acceptFailed(serverP);
       break;
     }
 
@@ -347,7 +392,8 @@ static void acceptDeal(CorHttpServer* serverP)
     {
       if (errno == EINTR)
         continue;
-      break;                                     // EAGAIN: the backlog is drained
+      acceptFailed(serverP);
+      break;
     }
 
     CorHttpServer* toP = &serverP->acceptV[serverP->acceptNext];
@@ -488,37 +534,20 @@ static CorHttpStatus writeAll(CorHttpConn* connP)
 //
 // upgradeHand - the 101 is written: the socket leaves this server, to the caller's upgrade callback
 //
-// The bytes the client sent behind the request are copied out first - they live in the read buffer,
-// which goes back to the pool with the connection. The connection is put back with fd -1, so it is
-// not closed: the socket is the callback's now.
+// The bytes the client sent behind the request are in the read buffer, so the connection goes back to the
+// pool after the callback - with fd -1, so it is not closed: the socket is the callback's now.
 //
 static void upgradeHand(CorHttpServer* serverP, CorHttpConn* connP)
 {
-  CorHttpUpgradeCb cb       = connP->upgradeCb;
-  void*            cls      = connP->upgradeCls;
-  int              fd       = connP->fd;
-  int              extraLen = connP->bufUsed - connP->requestEnd;
-  char*            extra    = NULL;
-
-  if (extraLen > 0)
-  {
-    extra = (char*) malloc(extraLen);
-    if (extra != NULL)
-      memcpy(extra, &connP->buf[connP->requestEnd], extraLen);
-    else
-      extraLen = 0;
-  }
-  else
-    extraLen = 0;
+  int fd = connP->fd;
 
   requestDone(serverP, connP);
   epoll_ctl(serverP->epollFd, EPOLL_CTL_DEL, fd, NULL);
 
   connP->fd = -1;
-  corHttpConnPut(serverP, connP);
+  connP->upgradeCb(fd, &connP->buf[connP->requestEnd], connP->bufUsed - connP->requestEnd, connP->upgradeCls);
 
-  cb(fd, extra, extraLen, cls);
-  free(extra);
+  corHttpConnPut(serverP, connP);
 }
 
 
@@ -587,6 +616,43 @@ static bool chunkFrame(CorHttpConn* connP, CorHttpStream* sP, char* data, int le
 
 // -----------------------------------------------------------------------------
 //
+// fileSend - sendfile() to a client that may be gone: EPIPE, not SIGPIPE
+//
+// send() has a flag for it, sendfile() has not. The signal is held back for this thread during the call, and
+// taken away if the call raised it. (macOS: corSendfile, and the socket does not signal.)
+//
+static ssize_t fileSend(int fd, int fileFd, off_t* offsetP, size_t size)
+{
+#if defined(__linux__)
+  sigset_t pipeSignal;
+  sigset_t before;
+
+  sigemptyset(&pipeSignal);
+  sigaddset(&pipeSignal, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &pipeSignal, &before);
+
+  ssize_t n     = sendfile(fd, fileFd, offsetP, size);
+  int     error = errno;
+
+  if ((n < 0) && (error == EPIPE))
+  {
+    struct timespec now = { 0, 0 };
+
+    sigtimedwait(&pipeSignal, NULL, &now);
+  }
+
+  pthread_sigmask(SIG_SETMASK, &before, NULL);
+  errno = error;
+  return n;
+#else
+  return sendfile(fd, fileFd, offsetP, size);
+#endif
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // bodyPump - a file or a stream body, after its headers: as much as the socket takes
 //
 // true: the body is complete - the response is over, as an in-memory one is when its buffer is out.
@@ -619,7 +685,7 @@ static bool bodyPump(CorHttpServer* serverP, CorHttpConn* connP)
       {
         off_t   off  = (off_t) connP->fileOffset;
         size_t  want = (connP->fileLeft > (1 << 30)) ? (1 << 30) : (size_t) connP->fileLeft;
-        ssize_t n    = sendfile(connP->fd, connP->fileFd, &off, want);
+        ssize_t n    = fileSend(connP->fd, connP->fileFd, &off, want);
 
         if (n < 0)
         {
@@ -655,9 +721,6 @@ static bool bodyPump(CorHttpServer* serverP, CorHttpConn* connP)
     }
 
     CorHttpStream* sP = connP->streamP;
-
-    if (sP == NULL)
-      return true;                               // no body of its own (HEAD), or done
 
     if (sP->lastQueued == true)
     {
@@ -714,8 +777,9 @@ static void streamDrain(CorHttpServer* serverP)
     CorHttpStream* nextP = sP->next;
 
     pthread_mutex_lock(&sP->mutex);
-    sP->queued = false;
-    sP->next   = NULL;
+    sP->queued    = false;
+    sP->next      = NULL;
+    bool overflow = sP->overflow;
     pthread_mutex_unlock(&sP->mutex);
 
     //
@@ -726,7 +790,9 @@ static void streamDrain(CorHttpServer* serverP)
 
     if ((connP != NULL) && (sP->started == true) && (connP->state == COR_HTTP_CONN_WRITING) && (connP->streamP == sP))
     {
-      if (bodyPump(serverP, connP) == true)
+      if (overflow == true)
+        connClose(serverP, connP);               // now: the socket may never take what is waiting for it
+      else if (bodyPump(serverP, connP) == true)
         responseDone(serverP, connP);
     }
 
@@ -859,14 +925,39 @@ static void errorSend(CorHttpServer* serverP, CorHttpConn* connP, int statusCode
 
 // -----------------------------------------------------------------------------
 //
-// requestReady - a whole request has arrived; hand it over
+// requestBehind - did the client send more than the request (an empty line apart)?
 //
-static void requestReady(CorHttpServer* serverP, CorHttpConn* connP)
+static bool requestBehind(CorHttpConn* connP)
+{
+  for (int ix = connP->requestEnd; ix < connP->bufUsed; ix++)
+  {
+    if ((connP->buf[ix] != '\r') && (connP->buf[ix] != '\n'))
+      return true;
+  }
+
+  return false;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// requestReady - bytes have arrived; if they make a whole request, hand it over
+//
+// 'last': the client has closed its side, no more is coming
+//
+static void requestReady(CorHttpServer* serverP, CorHttpConn* connP, bool last)
 {
   CorHttpStatus s = corHttpParse(connP);
 
   if (s == CorHttpAgain)
   {
+    if (last == true)
+    {
+      connClose(serverP, connP);                 // half a request: nothing to answer
+      return;
+    }
+
     //
     // Once per request, not once per read: a client that asked for it is told
     // to go ahead, and telling it twice would put a second interim response on
@@ -875,7 +966,9 @@ static void requestReady(CorHttpServer* serverP, CorHttpConn* connP)
     if ((connP->expectContinue == true) && (connP->continueSent == false))
     {
       connP->continueSent = true;
-      corHttpContinueSend(connP);
+
+      if (corHttpContinueSend(connP) == CorHttpError)
+        connClose(serverP, connP);
     }
 
     return;                                      // wait for the rest of it
@@ -899,8 +992,12 @@ static void requestReady(CorHttpServer* serverP, CorHttpConn* connP)
     return;
   }
 
-  if (serverP->keepAliveTimeout == 0)
-    connP->keepAlive = false;                    // and the response says so
+  //
+  // One request at a time: what the client sent behind this one is not served, and it is told so - the
+  // response says "Connection: close", which means that only this request was answered (RFC 9112 § 9.3.2)
+  //
+  if ((last == true) || (serverP->keepAliveTimeout == 0) || (requestBehind(connP) == true))
+    connP->keepAlive = false;
 
   connP->statusCode = 0;
   connP->inCallback = true;
@@ -1105,7 +1202,8 @@ static void resumeDrain(CorHttpServer* serverP)
 // sinkRead - read what the client sent while its response's body is being written, and drop it
 //
 // Not into the read buffer: the request the response answers is still there, and a caller may read it
-// until the request is over (CorHttpDoneCb). false: the client hung up, or the socket failed.
+// until the request is over (CorHttpDoneCb). What is dropped may be a request that the client waits for an
+// answer to: the connection ends with this response. false: the client hung up, or the socket failed.
 //
 static bool sinkRead(CorHttpConn* connP)
 {
@@ -1116,7 +1214,10 @@ static bool sinkRead(CorHttpConn* connP)
     ssize_t n = read(connP->fd, sink, sizeof(sink));
 
     if (n > 0)
+    {
+      connP->keepAlive = false;
       continue;
+    }
     if (n == 0)
       return false;
     if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
@@ -1135,7 +1236,18 @@ static bool sinkRead(CorHttpConn* connP)
 //
 static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t events)
 {
-  if (connP->suspendedHere == true)              // a coroutine owns it: readArm's MOD reports this again
+  //
+  // An event of a connection that an earlier event of the same turn has closed. Its place in the pool is free,
+  // or taken by a new connection, that has no events yet
+  //
+  if ((connP->state == COR_HTTP_CONN_FREE) || (connP->turn == serverP->turn))
+    return;
+
+  //
+  // A coroutine owns it: readArm's MOD reports this again. Or it is out of the epoll set since (corHttpSuspend,
+  // corHttpHold): the ADD that puts it back does
+  //
+  if (connP->state == COR_HTTP_CONN_IDLE)
   {
     connP->eventsMissed = true;
     return;
@@ -1147,25 +1259,26 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
     return;
   }
 
-  //
-  // A file or a stream body on its way: the client sends nothing now - what it does send is read and
-  // dropped (a request behind this one is not served; corHttp does not pipeline), and its hang-up closes
-  // the connection, which is how a stream's writer learns that it is gone
-  //
-  if (corHttpBodyBusy(connP) == true)
+  if (connP->state == COR_HTTP_CONN_WRITING)
   {
-    if ((events & EPOLLIN) && (sinkRead(connP) == false))
+    //
+    // A file or a stream body on its way: the client sends nothing now - what it does send is read and
+    // dropped (a request behind this one is not served; corHttp does not pipeline), and its hang-up closes
+    // the connection, which is how a stream's writer learns that it is gone
+    //
+    if ((events & EPOLLIN) && (corHttpBodyBusy(connP) == true) && (sinkRead(connP) == false))
     {
       connClose(serverP, connP);
       return;
     }
 
+    //
+    // A response in memory: what the client sends meanwhile stays in the socket, the MOD in readArm reports
+    // it once the response is out
+    //
     if ((events & EPOLLOUT) == 0)
       return;
-  }
 
-  if (events & EPOLLOUT)
-  {
     CorHttpStatus s = writeAll(connP);
 
     if (s == CorHttpAgain)
@@ -1194,24 +1307,13 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
   {
     CorHttpStatus s = readAll(serverP, connP);
 
-    if (s == CorHttpClosed)
-    {
-      //
-      // The peer closed. If a request was in flight it is incomplete by
-      // definition - nothing to answer, and answering would write to a socket
-      // whose other end is gone.
-      //
-      connClose(serverP, connP);
-      return;
-    }
-
     if (s == CorHttpTooLarge)
     {
       errorSend(serverP, connP, 413);
       return;
     }
 
-    if (s != CorHttpOk)
+    if ((s != CorHttpOk) && (s != CorHttpClosed))
     {
       connClose(serverP, connP);
       return;
@@ -1219,8 +1321,11 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
 
     connP->lastActivity = corHttpNowMs();
 
-    if (connP->bufUsed > 0)
-      requestReady(serverP, connP);
+    //
+    // The client has closed its side: it may still wait for the answer to a request that is here whole
+    //
+    if ((connP->bufUsed > 0) || (s == CorHttpClosed))
+      requestReady(serverP, connP, s == CorHttpClosed);
   }
 }
 
@@ -1241,6 +1346,9 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
 //
 static void idleSweep(CorHttpServer* serverP)
 {
+  if (serverP->acceptPaused == true)             // acceptFailed: another try
+    serverP->acceptPaused = (listenerArm(serverP) < 0);
+
   if (serverP->keepAliveTimeout <= 0)
     return;
 
@@ -1317,20 +1425,7 @@ CorHttpStatus corHttpInitOptions(CorHttpServer* serverP, unsigned short port, co
     return CorHttpError;
   }
 
-  struct epoll_event ev;
-
-  //
-  // The listener is LEVEL-triggered, alone among the fds here. Edge triggering
-  // it would mean an accept loop that must drain the backlog perfectly or lose
-  // a connection until the next one arrives; level triggering re-reports it,
-  // which for the one fd that must never drop anything is worth the extra
-  // wakeup. Everything else is edge-triggered.
-  //
-  memset(&ev, 0, sizeof(ev));
-  ev.events   = EPOLLIN;
-  ev.data.ptr = NULL;                            // NULL = the listener
-
-  if ((noListener == false) && (epoll_ctl(serverP->epollFd, EPOLL_CTL_ADD, serverP->listenFd, &ev) < 0))
+  if ((noListener == false) && (listenerArm(serverP) < 0))
   {
     corHttpRelease(serverP);
     return CorHttpError;
@@ -1343,6 +1438,8 @@ CorHttpStatus corHttpInitOptions(CorHttpServer* serverP, unsigned short port, co
     corHttpRelease(serverP);
     return CorHttpError;
   }
+
+  struct epoll_event ev;
 
   memset(&ev, 0, sizeof(ev));
   ev.events   = EPOLLIN;
@@ -1393,6 +1490,8 @@ CorHttpStatus corHttpServe(CorHttpServer* serverP)
         continue;
       return CorHttpError;
     }
+
+    serverP->turn += 1;
 
     for (int ix = 0; ix < n; ix++)
     {
