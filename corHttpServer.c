@@ -37,10 +37,12 @@
 #include <stdio.h>                               // snprintf
 #include <stdlib.h>                              // realloc, free
 #include <string.h>                              // memset, strerror
-#include <sys/socket.h>                          // socket, bind, listen, accept4, setsockopt, send, MSG_NOSIGNAL
+#include <sys/socket.h>                          // socket, bind, listen, accept4, setsockopt, send, sendmsg, MSG_NOSIGNAL
+#include <sys/uio.h>                             // struct iovec
 #include <unistd.h>                              // read, write, close
 
 #include "corBase/corLinux.h"                    // epoll, eventfd, accept4, sendfile (macOS: kqueue, a pipe)
+#include "corBase/corMemory.h"                   // corMalloc, corMemoryShort
 #include "corBase/corCoLoop.h"                  // corCoLoopEvent, corCoLoopExpire, corCoLoopTimeoutMs
 #include "corHttp/CorHttp.h"                     // CorHttpServer, CorHttpConn
 #include "corHttp/corHttpInternal.h"             // Own interface
@@ -308,6 +310,18 @@ static void connTake(CorHttpServer* serverP, int fd)
 
 // -----------------------------------------------------------------------------
 //
+// acceptPause - no new connections until the next sweep: they wait in the backlog
+//
+static void acceptPause(CorHttpServer* serverP)
+{
+  epoll_ctl(serverP->epollFd, EPOLL_CTL_DEL, serverP->listenFd, NULL);
+  serverP->acceptPaused = true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // acceptFailed - accept4() gave no connection: the backlog is drained, or there is nothing to have one with
 //
 static void acceptFailed(CorHttpServer* serverP)
@@ -315,8 +329,7 @@ static void acceptFailed(CorHttpServer* serverP)
   if ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == ECONNABORTED))
     return;
 
-  epoll_ctl(serverP->epollFd, EPOLL_CTL_DEL, serverP->listenFd, NULL);
-  serverP->acceptPaused = true;
+  acceptPause(serverP);
 }
 
 
@@ -356,12 +369,19 @@ static int listenerArm(CorHttpServer* serverP)
 // Any other error is one that asking again does not help against: no descriptor
 // left (EMFILE), no memory. The connection stays in the backlog and the listener,
 // level-triggered, would report it again at once, and again - so it is left out of
-// the epoll until the next sweep, a second later at most.
+// the epoll until the next sweep, a second later at most. And so it is, before asking,
+// while the process is short of memory (corMemoryShort): no work is taken on.
 //
 static void acceptAll(CorHttpServer* serverP)
 {
   while (true)
   {
+    if (corMemoryShort() == true)
+    {
+      acceptPause(serverP);
+      break;
+    }
+
     int fd = accept4(serverP->listenFd, NULL, NULL, SOCK_NONBLOCK);
 
     if (fd < 0)
@@ -386,6 +406,12 @@ static void acceptDeal(CorHttpServer* serverP)
 {
   while (true)
   {
+    if (corMemoryShort() == true)
+    {
+      acceptPause(serverP);
+      break;
+    }
+
     int fd = accept4(serverP->listenFd, NULL, NULL, SOCK_NONBLOCK);
 
     if (fd < 0)
@@ -578,7 +604,7 @@ static bool chunkFrame(CorHttpConn* connP, CorHttpStream* sP, char* data, int le
   int size = len + 32;
 
   free(connP->writeBuf);
-  connP->writeBuf = (char*) malloc(size);
+  connP->writeBuf = (char*) corMalloc(size);
   connP->writeLen = 0;
   connP->writePos = 0;
 
@@ -925,6 +951,71 @@ static void errorSend(CorHttpServer* serverP, CorHttpConn* connP, int statusCode
 
 // -----------------------------------------------------------------------------
 //
+// sinkRead - read what the client sent while its response's body is being written, and drop it
+//
+// Not into the read buffer: the request the response answers is still there, and a caller may read it
+// until the request is over (CorHttpDoneCb). What is dropped may be a request that the client waits for an
+// answer to: the connection ends with this response. false: the client hung up, or the socket failed.
+//
+static bool sinkRead(CorHttpConn* connP)
+{
+  char sink[4096];
+
+  while (true)
+  {
+    ssize_t n = read(connP->fd, sink, sizeof(sink));
+
+    if (n > 0)
+    {
+      connP->keepAlive = false;
+      continue;
+    }
+    if (n == 0)
+      return false;
+    if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
+      return true;
+    if (errno == EINTR)
+      continue;
+    return false;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// memoryShortSend - 503, without an allocation: the process is short of memory (corMemoryShort)
+//
+// The text is ready, and goes to the socket from where it is. If the socket does not take it - this is the first a
+// client hears on a new request, so it has room - the client sees the connection closed. No Date: a 5xx may go
+// without (RFC 9110 § 6.6.1).
+//
+static void memoryShortSend(CorHttpServer* serverP, CorHttpConn* connP)
+{
+  static const char head[] = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 5\r\n"
+                             "Content-Type: application/json\r\nContent-Length: 123\r\n\r\n";
+  static const char body[] = "{\"type\":\"about:blank\",\"title\":\"Service Unavailable\",\"status\":503,"
+                             "\"detail\":\"out of memory for the moment: nothing was done\"}";
+  struct iovec      io[2]  = { { (void*) head, sizeof(head) - 1 }, { (void*) body, sizeof(body) - 1 } };
+  struct msghdr     msg;
+
+  _Static_assert(sizeof(body) - 1 == 123, "the Content-Length");
+
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_iov    = io;
+  msg.msg_iovlen = ((connP->method.s != NULL) && (strncmp(connP->method.s, "HEAD", 4) == 0)) ? 1 : 2;
+
+  ssize_t sent = sendmsg(connP->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+  (void) sent;                                   // gone or not, the connection is closed
+  (void) sinkRead(connP);                        // closed with bytes unread, the client is sent a reset and may lose the answer
+
+  connClose(serverP, connP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // requestBehind - did the client send more than the request (an empty line apart)?
 //
 static bool requestBehind(CorHttpConn* connP)
@@ -989,6 +1080,12 @@ static void requestReady(CorHttpServer* serverP, CorHttpConn* connP, bool last)
   if (connP->headersTruncated)
   {
     errorSend(serverP, connP, 431);
+    return;
+  }
+
+  if (corMemoryShort() == true)
+  {
+    memoryShortSend(serverP, connP);
     return;
   }
 
@@ -1199,39 +1296,6 @@ static void resumeDrain(CorHttpServer* serverP)
 
 // -----------------------------------------------------------------------------
 //
-// sinkRead - read what the client sent while its response's body is being written, and drop it
-//
-// Not into the read buffer: the request the response answers is still there, and a caller may read it
-// until the request is over (CorHttpDoneCb). What is dropped may be a request that the client waits for an
-// answer to: the connection ends with this response. false: the client hung up, or the socket failed.
-//
-static bool sinkRead(CorHttpConn* connP)
-{
-  char sink[4096];
-
-  while (true)
-  {
-    ssize_t n = read(connP->fd, sink, sizeof(sink));
-
-    if (n > 0)
-    {
-      connP->keepAlive = false;
-      continue;
-    }
-    if (n == 0)
-      return false;
-    if ((errno == EAGAIN) || (errno == EWOULDBLOCK))
-      return true;
-    if (errno == EINTR)
-      continue;
-    return false;
-  }
-}
-
-
-
-// -----------------------------------------------------------------------------
-//
 // connEvent -
 //
 static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t events)
@@ -1313,6 +1377,12 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
       return;
     }
 
+    if (s == CorHttpOutOfMemory)                 // no room for the request: not waited for, this loop has others
+    {
+      memoryShortSend(serverP, connP);
+      return;
+    }
+
     if ((s != CorHttpOk) && (s != CorHttpClosed))
     {
       connClose(serverP, connP);
@@ -1346,7 +1416,7 @@ static void connEvent(CorHttpServer* serverP, CorHttpConn* connP, uint32_t event
 //
 static void idleSweep(CorHttpServer* serverP)
 {
-  if (serverP->acceptPaused == true)             // acceptFailed: another try
+  if ((serverP->acceptPaused == true) && (corMemoryShort() == false))    // acceptPause: another try
     serverP->acceptPaused = (listenerArm(serverP) < 0);
 
   if (serverP->keepAliveTimeout <= 0)

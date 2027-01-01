@@ -45,6 +45,7 @@
 #include <sys/socket.h>                          // send, MSG_NOSIGNAL
 
 #include "corBase/corLinux.h"                    // MSG_NOSIGNAL (macOS: 0, SIGPIPE ignored)
+#include "corBase/corMemory.h"                   // corMalloc
 #include "corHttp/CorHttp.h"                     // CorHttpConn
 #include "corHttp/corHttpInternal.h"             // Own interface
 
@@ -249,7 +250,7 @@ CorHttpStatus corHttpResponseRender(CorHttpConn* connP)
   if (connP->writeBuf != NULL)
     free(connP->writeBuf);
 
-  connP->writeBuf = (char*) malloc(size);
+  connP->writeBuf = (char*) corMalloc(size);
 
   if (connP->writeBuf == NULL)
     return CorHttpOutOfMemory;

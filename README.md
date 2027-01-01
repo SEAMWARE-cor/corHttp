@@ -54,6 +54,11 @@ every accept and every read loops until `EAGAIN` and nothing may return early
 having done some. One thread means no lock on the connection pool, no atomic on
 the free list, and no way to interleave two responses on one socket.
 
+**Short of memory: no new work.** While an allocation of the process waits for memory (corBase's
+`corMemoryShort()`), a loop accepts no connection - they wait in the backlog - and a request that
+arrives on an open one gets a `503` with `Retry-After: 5`, from a text that is ready: it takes no
+memory. The callback never sees it. So does a request there is no memory to read.
+
 **Several loops on one port, one of them accepting.** A server is one loop on one
 thread; more cores take more servers on the same port. Each can hold a listen socket
 of its own (`SO_REUSEPORT`, asked for with `corHttpInitOptions()` and `reusePort`),
