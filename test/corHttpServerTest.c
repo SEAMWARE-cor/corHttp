@@ -23,6 +23,7 @@
 #include <unistd.h>                     // write, close, unlink, rmdir, usleep
 
 #include "corBase/corUnitTest.h"        // COR_TEST, COR_CHECK*
+#include "corBase/corMemory.h"          // corMemoryWaiting
 #include "corBase/corCo.h"              // corCoCreate
 #include "corBase/corCoLoop.h"          // corCoLoopInit, corCoLoopWait, corCoLoopResume
 #include "corBase/corLinux.h"           // corEventfdSignal, epoll_event
@@ -1636,6 +1637,9 @@ COR_TEST(continueRefused)
 }
 
 
+// The answer without memory (memoryShortSend): what the socket holds of the request is read and dropped, for it to arrive
+#define SHORT_HEAD "HTTP/1.1 503 Service Unavailable|Connection: close|Retry-After: 5|Content-Type: application/json|Content-Length: 123|"
+
 COR_TEST(noMemoryForTheRequest)
 {
   static char text[20001];
@@ -1646,8 +1650,12 @@ COR_TEST(noMemoryForTheRequest)
   serverStart();
   int fd = client();
   say(fd, text);
+  COR_CHECK(strncmp(answer(fd), SHORT_HEAD, sizeof(SHORT_HEAD) - 1) == 0);
   COR_CHECK(ended(fd));
   mocksOff();
+  fd = client();
+  COR_CHECK_STR(ask(fd, GET), OK("9", "GET /a []"));                     // the server is well
+  close(fd);
   serverStop();
 }
 
@@ -1800,6 +1808,44 @@ COR_TEST(noDescriptorForAConnection)
   acceptsRefused = 0;
   COR_CHECK_STR(answer(fd), OK("9", "GET /a []"));
   close(fd);
+  serverStop();
+}
+
+
+//
+// The process is short of memory (corMemoryShort): a request gets a 503 that is ready, the callback never sees it, and no
+// connection is accepted until there is memory again
+//
+
+COR_TEST(shortOfMemory)
+{
+  serverStart();
+  int one  = client();
+  int head = client();
+  COR_CHECK_STR(ask(one, GET), OK("9", "GET /a []"));
+  COR_CHECK_STR(ask(head, GET), OK("9", "GET /a []"));
+  int served = requests;
+
+  atomic_store(&corMemoryWaiting, 1);
+
+  COR_CHECK_STR(ask(one, GET),
+                SHORT_HEAD "{\"type\":\"about:blank\",\"title\":\"Service Unavailable\",\"status\":503,\"detail\":\"out of memory for the moment: nothing was done\"}");
+  COR_CHECK(ended(one));
+
+  char buf[400];
+  say(head, "HEAD /a HTTP/1.1\r\n\r\n");
+  int len = bytesIn(head, buf, sizeof(buf));
+  COR_CHECK((len > 4) && (memcmp(&buf[len - 4], "\r\n\r\n", 4) == 0));     // no body
+
+  int two = client();                                                 // in the backlog
+  say(two, GET);
+  msleep(1500);                                                       // longer than a sweep
+  COR_CHECK_INT(requests, served);
+  COR_CHECK_INT(server.activeConns, 0);
+
+  atomic_store(&corMemoryWaiting, 0);
+  COR_CHECK_STR(answer(two), OK("9", "GET /a []"));
+  close(two);
   serverStop();
 }
 
